@@ -50,7 +50,8 @@ final class OalpDocument: NSDocument, WKScriptMessageHandler, WKNavigationDelega
             guard let new = body["text"] as? String, new != text else { return }
             text = new
             updateChangeCount(.changeDone)
-        case "stick": StickUpdater.shared.start()
+        case "stick": StickUpdater.shared.look(for: self)
+        case "stickSave", "stickUpdate": StickUpdater.shared.handle(body, from: self)
         default: break
         }
     }
@@ -73,6 +74,11 @@ final class OalpDocument: NSDocument, WKScriptMessageHandler, WKNavigationDelega
         guard let dir = fileURL?.deletingLastPathComponent(),
               let names = try? FileManager.default.contentsOfDirectory(atPath: dir.path) else { return NSNull() }
         return names.filter { !$0.hasPrefix(".") }
+    }
+
+    // Calls App.stick.<function>(value, more) in the page.
+    func stickPage(_ function: String, _ value: Any?, _ more: Any? = nil) {
+        web?.callAsyncJavaScript("App.stick[f](a, b)", arguments: ["f": function, "a": value ?? NSNull(), "b": more ?? NSNull()], in: nil, in: .page)
     }
 
     private func js(_ code: String) { web?.evaluateJavaScript(code) }
@@ -104,8 +110,19 @@ final class OalpDocument: NSDocument, WKScriptMessageHandler, WKNavigationDelega
     @objc func undoEdit(_ sender: Any?) { js("App.undo()") }
     @objc func redoEdit(_ sender: Any?) { js("App.redo()") }
     @objc func runProgram(_ sender: Any?) { js("App.run()") }
+    @objc func openStick(_ sender: Any?) { js("App.stick.open()") }
     @objc func showText(_ sender: Any?) { js("App.view('text')") }
     @objc func showBlocks(_ sender: Any?) { js("App.view('blocks')") }
+
+    // The page's confirm() questions.
+    func webView(_ w: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (Bool) -> Void) {
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        completionHandler(alert.runModal() == .alertFirstButtonReturn)
+    }
 
     // Links never leave the page.
     func webView(_ w: WKWebView, decidePolicyFor action: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
@@ -152,9 +169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Run Preview", #selector(OalpDocument.runProgram(_:)), "r"), .separator(),
             item("Text", #selector(OalpDocument.showText(_:)), "1"),
             item("Blocks", #selector(OalpDocument.showBlocks(_:)), "2")])
-        let update = item("Update Stick…", #selector(StickUpdater.updateStick(_:)), "u")
-        update.target = StickUpdater.shared
-        menu("Stick", [update])
+        menu("Stick", [item("Settings and Update…", #selector(OalpDocument.openStick(_:)), "u")])
         menu("Window", [
             item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
             item("Zoom", #selector(NSWindow.performZoom(_:)))])

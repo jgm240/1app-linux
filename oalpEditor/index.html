@@ -18,7 +18,7 @@
     <button role="tab" id="tab-blocks" aria-controls="blocks-view">Blocks</button>
   </div>
   <span id="name"></span>
-  <button id="stick">Update stick…</button>
+  <button id="stick">Stick…</button>
   <button id="run" class="primary">Run</button>
 </header>
 <main>
@@ -49,8 +49,18 @@
     <div><h2>Variables</h2><table id="vars"></table></div>
   </div>
 </div>
+<div id="stick-page" hidden role="dialog" aria-modal="true" aria-label="Stick">
+  <div class="runner-bar">
+    <strong>Stick</strong>
+    <span class="space"></span>
+    <button id="stick-refresh">Refresh</button>
+    <button id="stick-close">Close</button>
+  </div>
+  <div id="stick-body"></div>
+</div>
 <input type="file" id="picker-file" accept=".oalp,.OALP" hidden>
 <script src="oalp.js"></script>
+<script src="stick.js"></script>
 <script src="editor.js"></script>
 </body>
 </html>

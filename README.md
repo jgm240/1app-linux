@@ -14,7 +14,7 @@ The image is 6 GB, whatever the size of the stick. For more room, build your own
 
 ## Update a stick
 
-`1APPL.VER` on the stick shows its version. To update, plug the stick into a Mac and choose **Update stick…** in oalpEditor. Your settings, programs and saved files stay.
+`1APPL.VER` on the stick shows its version. To update, plug the stick into a Mac and click **Stick…** in oalpEditor. It gets the newest version from GitHub. Your settings, programs and saved files stay.
 
 Without oalpEditor: download `1app-update.zip` and run `oalpEditor/update-stick.sh 1app-update.zip /Volumes/1APPLINUX`. The stick needs about 900 MB of free space for the update.
 
@@ -28,6 +28,8 @@ Everything the program stores in its home folder (`/home/app`) is kept, for exam
 - To save nothing, delete the whole `1APPL.PERS` folder.
 
 ## 1APPCFG.TXT
+
+Edit this file with any text editor, or as a form in oalpEditor (**Stick…**).
 
 | Setting | Meaning |
 |---|---|
@@ -66,5 +68,6 @@ Everything the program stores in its home folder (`/home/app`) is kept, for exam
 | `python3 tests/test_oalp.py` | Tests the OALP language |
 | `python3 tests/test_editor.py` (needs Node) | Tests that oalpEditor and the real language agree |
 | `tests/test_update.sh` (macOS) | Tests the stick updater |
+| `tests/test_config.sh` (needs Node and Docker) | Tests that oalpEditor and 1app Linux read the same settings |
 
 The version number is in `VERSION`. The image contains Debian 13 packages, which keep their own licenses.

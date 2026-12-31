@@ -429,6 +429,7 @@ const App = {
   undo() { if (view === "blocks" && !(document.activeElement || document.body).matches("input")) step(undo, redo); else document.execCommand("undo"); },
   redo() { if (view === "blocks" && !(document.activeElement || document.body).matches("input")) step(redo, undo); else document.execCommand("redo"); },
   run: () => preview(),
+  stick: StickPage,
 };
 window.App = App;
 
@@ -450,10 +451,13 @@ $("picker-file").addEventListener("change", async e => {
 $("tab-text").onclick = () => show("text");
 $("tab-blocks").onclick = () => show("blocks");
 $("run").onclick = () => preview();
-$("stick").onclick = () => host.postMessage({ t: "stick" });
+$("stick").onclick = () => StickPage.open();
+$("stick-refresh").onclick = () => StickPage.refresh();
+$("stick-close").onclick = () => StickPage.close();
 
 addEventListener("keydown", e => {
   const command = e.metaKey || e.ctrlKey, typing = e.target.matches("input, textarea, select");
+  if (!$("stick-page").hidden) { if (e.key === "Escape") StickPage.close(); return; }
   if (!$("runner").hidden) { if (e.key === "Escape") closePreview(); return; }
   if (!host && command && e.key === "s") { e.preventDefault(); document.querySelector("[data-do=save]").click(); }
   if (!host && command && e.key === "r") { e.preventDefault(); preview(); }

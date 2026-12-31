@@ -12,7 +12,7 @@ done
 wait
 lipo -create "$work/arm64" "$work/x86_64" -output "$new/MacOS/oalpEditor"
 install -m 755 update-stick.sh "$new/Resources/"
-cp index.html style.css oalp.js editor.js "$new/Resources/editor/"
+cp index.html style.css oalp.js stick.js editor.js "$new/Resources/editor/"
 xcrun swift icon.swift "$work/icon.iconset"
 iconutil -c icns "$work/icon.iconset" -o "$new/Resources/icon.icns"
 cat > "$new/Info.plist" <<P

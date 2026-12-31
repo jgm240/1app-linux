@@ -1,4 +1,5 @@
-// Updates the system on a 1app Linux stick, from the newest GitHub release or a file.
+// Works on 1app Linux sticks for the Stick page: finds them, saves 1APPCFG.TXT,
+// and updates the system from the newest GitHub release or a file.
 // The work on the stick itself is done by update-stick.sh.
 import Cocoa
 import CryptoKit
@@ -19,22 +20,61 @@ final class StickUpdater: NSObject, URLSessionDownloadDelegate {
     }
 
     private var busy = false
+    private var release: Release?
     private var panel: NSPanel?
     private let bar = NSProgressIndicator()
     private let label = NSTextField(labelWithString: "")
     private var cancel: (() -> Void)?
     private var downloaded: ((Result<URL, Error>) -> Void)?
 
-    @objc func updateStick(_ sender: Any?) { start() }
+    private weak var page: OalpDocument?
 
-    func start() {
+    // MARK: Stick page
+
+    func look(for page: OalpDocument) {
+        sendSticks(to: page)
+        fetchRelease { release in
+            self.release = release
+            page.stickPage("showLatest", release.map { ["version": $0.version, "size": $0.size] })
+        }
+    }
+
+    private func sendSticks(to page: OalpDocument) {
+        page.stickPage("show", Self.findSticks().map { s -> [String: Any] in
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: s.url.path)) ?? []
+            return ["path": s.url.path, "name": s.name, "version": s.version ?? "",
+                    "config": Self.config(of: s) ?? "", "files": names.filter { !$0.hasPrefix(".") }]
+        })
+    }
+
+    static func config(of stick: Stick) -> String? {
+        (try? Data(contentsOf: stick.url.appendingPathComponent("1APPCFG.TXT"))).map { String(decoding: $0, as: UTF8.self) }
+    }
+
+    func handle(_ body: [String: Any], from page: OalpDocument) {
+        // Only ever touch a disk that is still a 1app Linux stick.
+        guard let path = body["path"] as? String, let stick = Self.findSticks().first(where: { $0.url.path == path }) else {
+            page.stickPage("saved", "The stick is no longer connected.")
+            return
+        }
+        if body["t"] as? String == "stickSave" {
+            guard let config = body["config"] as? String else { return }
+            guard Self.config(of: stick) == body["before"] as? String else {
+                page.stickPage("saved", "1APPCFG.TXT was changed by something else. Click Refresh and try again.")
+                return
+            }
+            do {
+                try Data(config.utf8).write(to: stick.url.appendingPathComponent("1APPCFG.TXT"), options: .atomic)
+                page.stickPage("saved", nil, config)
+            } catch { page.stickPage("saved", error.localizedDescription) }
+            return
+        }
         guard !busy else { panel?.makeKeyAndOrderFront(nil); return }
         busy = true
-        let sticks = Self.findSticks()
-        guard !sticks.isEmpty else {
-            return finish("No 1app Linux stick found", "Plug in the stick and wait until it appears in the Finder.")
-        }
-        fetchRelease { release in self.ask(sticks, release) }
+        self.page = page
+        if body["file"] as? Bool == true { chooseFile(for: stick) }
+        else if let release { download(release, for: stick) }
+        else { busy = false }
     }
 
     static func findSticks() -> [Stick] {
@@ -65,36 +105,6 @@ final class StickUpdater: NSObject, URLSessionDownloadDelegate {
             }
             DispatchQueue.main.async { done(release) }
         }.resume()
-    }
-
-    // MARK: Asking
-
-    private func ask(_ sticks: [Stick], _ release: Release?) {
-        let alert = NSAlert()
-        alert.messageText = sticks.count == 1 ? "Update the stick “\(sticks[0].name)”?" : "Which stick do you want to update?"
-        var lines = sticks.map { "On \($0.name): \($0.version.map { "version \($0)" } ?? "a version before 1.1")" }
-        if let release {
-            let size = ByteCountFormatter.string(fromByteCount: release.size, countStyle: .file)
-            lines.append("Newest: version \(release.version) (\(size) download)")
-            if sticks.count == 1, sticks[0].version == release.version { lines.append("The stick is up to date.") }
-        } else {
-            lines.append("The newest version could not be looked up. You can still use an update file.")
-        }
-        lines.append("\nYour settings, programs and saved files stay on the stick. Do not unplug it during the update.")
-        alert.informativeText = lines.joined(separator: "\n")
-        let choice = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 260, height: 26))
-        if sticks.count > 1 {
-            for s in sticks { choice.menu?.addItem(NSMenuItem(title: s.name, action: nil, keyEquivalent: "")) }
-            alert.accessoryView = choice
-        }
-        if release != nil { alert.addButton(withTitle: "Download and Update") }
-        alert.addButton(withTitle: "Use a File…")
-        alert.addButton(withTitle: "Cancel").keyEquivalent = "\u{1b}"
-        let answer = alert.runModal().rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue + (release == nil ? 1 : 0)
-        let stick = sticks[max(0, sticks.count > 1 ? choice.indexOfSelectedItem : 0)]
-        if answer == 0, let release { download(release, for: stick) }
-        else if answer == 1 { chooseFile(for: stick) }
-        else { busy = false }
     }
 
     private func chooseFile(for stick: Stick) {
@@ -197,6 +207,7 @@ final class StickUpdater: NSObject, URLSessionDownloadDelegate {
 
     private func offerEject(_ stick: Stick) {
         close()
+        if let page { sendSticks(to: page) }
         let version = Self.findSticks().first { $0.url == stick.url }?.version
         let alert = NSAlert()
         alert.messageText = "The stick is up to date"
@@ -204,7 +215,9 @@ final class StickUpdater: NSObject, URLSessionDownloadDelegate {
         alert.addButton(withTitle: "Eject")
         alert.addButton(withTitle: "Keep It Connected")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        do { try NSWorkspace.shared.unmountAndEjectDevice(at: stick.url) } catch { finish("The stick could not be ejected", error.localizedDescription) }
+        do { try NSWorkspace.shared.unmountAndEjectDevice(at: stick.url)
+            if let page { sendSticks(to: page) }
+        } catch { finish("The stick could not be ejected", error.localizedDescription) }
     }
 
     // MARK: Windows
