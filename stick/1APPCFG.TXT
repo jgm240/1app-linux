@@ -1,0 +1,27 @@
+# 1app Linux configuration
+# https://github.com/jgm240/1app-linux
+# Lines starting with # are ignored. Only APP is needed.
+
+# The program to start: a .sh, .AppImage or .OALP file on this USB stick.
+# Use / for folders, for example  APP=myapp/start.sh
+#   APP=FIRSTSH      starts the first .sh file (by name)
+#   APP=FIRSTAPPIMG  starts the first .AppImage file (by name)
+# If APP is empty and the stick has exactly one of these files at
+# the top level, that one is started.
+APP=HELLO.sh
+
+# Extra arguments for the program
+ARGS=
+
+# When the program is closed:  poweroff  or  restart (start it again)
+ONEXIT=poweroff
+
+# Keyboard layout: us, de, fr, gb, ch ...
+KEYBOARD=us
+
+# Time zone, for example Europe/Berlin
+TIMEZONE=UTC
+
+# Wi-Fi (wired network works by itself). Anyone with the stick can read this.
+WIFI_SSID=
+WIFI_PASSWORD=

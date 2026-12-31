@@ -1,0 +1,716 @@
+#!/usr/bin/python3
+"""Runs a .OALP file (1app Linux programming language). See OALP.md.
+
+Exit status: 0 end of file, 1 error, 100 exit(poweroff), 101 exit(restart).
+
+oalpEditor/oalp.js is a second implementation of Parser and evaluate().
+tests/test_editor.py checks that both agree.
+"""
+import os
+import random
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+SHELL_QUOTES = "\"'"
+EXITS = {"poweroff": 100, "restart": 101}
+BREAK = "break"
+COMMANDS = ("picker window input slider checkbox file notify set if ifnot else "
+            "repeat while break wait cmd launch dropToConsole exit").lower().split()
+RESERVED = set(COMMANDS) | {"do", "and", "or", "not", "true", "false", "random"}
+STRING = r'"((?:\\.|[^"\\\n])*)"'
+NAME = r"[A-Za-z_][A-Za-z0-9_]*"
+
+
+class OalpError(Exception):
+    pass
+
+
+class Parser:
+    """Turns the text into a list of {"t": kind, "line": number, ...} nodes."""
+
+    def __init__(self, text, parent=None, line=0):
+        self.s = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+        self.i = 0
+        self.parent_line = line
+        self.names = parent.names if parent else set()   # variables set anywhere
+        self.uses = parent.uses if parent else []        # (name, line, message if unset)
+
+    def line(self):
+        return self.parent_line or self.s.count("\n", 0, self.i) + 1
+
+    def fail(self, message, line=None):
+        raise OalpError(f"line {line or self.line()}: {message}")
+
+    def match(self, pattern):
+        m = re.compile(pattern, re.I | re.A).match(self.s, self.i)
+        if m:
+            self.i = m.end()
+        return m
+
+    def program(self):
+        body = self.block(None, False)
+        if self.i < len(self.s):
+            self.fail('"}" without a matching "{"')
+        for name, line, message in self.uses:
+            if name not in self.names:
+                self.fail(message, line)
+        return body
+
+    # ---- Blocks and statements ----
+
+    def block(self, options, loop, one_line=False):
+        """Statements up to "}", the end of the file or, if one_line, the line."""
+        out = []
+        while True:
+            self.match(r"(?:[ \t]|#[^\n]*)*" if one_line else r"(?:\s|#[^\n]*)*")
+            if self.i >= len(self.s) or self.s[self.i] in "}\n":
+                return out
+            line, start = self.line(), self.i
+            if self.match(r"else\b"):
+                if not out or out[-1]["t"] != "if" or out[-1]["else"] is not None:
+                    if one_line and out:   # belongs to the "if" around this line
+                        self.i = start
+                        return out
+                    self.fail('"else" must come right after an "if" or "ifnot"', line)
+                if not self.match(r"[ \t]+do\b"):
+                    self.fail('"else" must look like: else do ...', line)
+                out[-1]["else"] = self.after_do(options, loop, line)
+            else:
+                out.append(self.statement(options, loop, line))
+
+    def braces(self, word, options, loop, line):
+        if not self.match(r"\s*\{"):
+            self.fail(f'{word}(...) must be followed by "{{"', line)
+        return self.close(word, options, loop, line)
+
+    def close(self, word, options, loop, line):
+        body = self.block(options, loop)
+        if not self.match(r"\}"):
+            self.fail(f'this {word} is missing its closing "}}"', line)
+        return body
+
+    def after_do(self, options, loop, line):
+        if self.match(r"[ \t]*\{"):
+            return self.close('"do {"', options, loop, line)
+        body = self.block(options, loop, one_line=True)
+        if not body:
+            self.fail('nothing to do after "do"', line)
+        return body
+
+    def statement(self, options, loop, line):
+        m = self.match(r"(" + "|".join(sorted(COMMANDS, key=len, reverse=True)) + r")\b")
+        if not m:
+            word = re.compile(r"\S+").match(self.s, self.i).group()
+            self.fail(f'"{word}" is not a command')
+        word = m.group(1).lower()
+        node = {"t": word, "line": line}
+        getattr(self, "do_" + word)(node, options, loop, line)
+        return node
+
+    def do_picker(self, node, options, loop, line):
+        names = [n.strip() for n in self.parens("picker").split(";")]
+        if not all(names):
+            self.fail("picker has an empty option", line)
+        node.update(options=names, body=self.braces("picker", names, loop, line))
+
+    def do_window(self, node, options, loop, line):
+        text, settings = self.arguments("window", line, buttons="Name1 Name2", exitButtonShown="true")
+        buttons = ["OK"]
+        if "buttons" in settings:
+            buttons = [a or b for a, b in re.findall(r'"([^"]+)"|([^\s"]+)', settings["buttons"])]
+            if not buttons:
+                self.fail("buttons: needs at least one name", line)
+        exit_shown = self.flag(settings, "exitButtonShown", line)
+        if exit_shown and "exit" in buttons:
+            self.fail('a button cannot be called "exit" when exitButtonShown is true', line)
+        node.update(text=text, buttons=buttons, exit=exit_shown, body=[])
+        if self.match(r"\s*\{"):
+            node["body"] = self.close("window", buttons + ["exit"] * exit_shown, loop, line)
+
+    def do_input(self, node, options, loop, line):
+        name, text, settings = self.arguments("input", line, True, default='"text"', number="true", hidden="true")
+        node.update(name=name, text=text, default=self.setting(settings, "default", line),
+                    number=self.flag(settings, "number", line), hidden=self.flag(settings, "hidden", line))
+
+    def do_slider(self, node, options, loop, line):
+        name, text, settings = self.arguments("slider", line, True, **{"from": "0", "to": "100", "default": "50"})
+        node.update(name=name, text=text)
+        for key in ("from", "to", "default"):
+            node[key] = self.setting(settings, key, line)
+
+    def do_checkbox(self, node, options, loop, line):
+        name, text, settings = self.arguments("checkbox", line, True, default="true")
+        node.update(name=name, text=text, default=self.setting(settings, "default", line))
+
+    def do_file(self, node, options, loop, line):
+        name, text, settings = self.arguments("file", line, True, type="AppImage")
+        kind = settings.get("type", "all").lower()
+        if kind not in ("appimage", "sh", "all"):
+            self.fail("type: must be AppImage, sh or all", line)
+        node.update(name=name, text=text, type=kind)
+
+    def do_notify(self, node, options, loop, line):
+        text, settings = self.arguments("notify", line, seconds="3")
+        node.update(text=text, seconds=self.setting(settings, "seconds", line))
+
+    def do_set(self, node, options, loop, line):
+        m = self.match(r"[ \t]+([^\s=]+)[ \t]*=(?!=)")
+        if not m:
+            self.fail('"set" must look like: set name = value', line)
+        node.update(name=self.variable(m.group(1), line), value=self.expression())
+
+    def do_if(self, node, options, loop, line, word="if"):
+        self.match(r"[ \t]+")
+        node.update(t="if", negate=word == "ifnot", cond=self.condition(options, line, word),
+                    body=None)
+        node["body"] = self.after_do(options, loop, line)
+        node["else"] = None
+
+    def do_ifnot(self, node, options, loop, line):
+        self.do_if(node, options, loop, line, "ifnot")
+
+    def do_repeat(self, node, options, loop, line):
+        node.update(times=self.inside("repeat", line), body=self.braces("repeat", options, True, line))
+
+    def do_while(self, node, options, loop, line):
+        node.update(cond=self.inside("while", line), body=self.braces("while", options, True, line))
+
+    def do_break(self, node, options, loop, line):
+        if not loop:
+            self.fail('"break" only works inside repeat or while', line)
+
+    def do_wait(self, node, options, loop, line):
+        node.update(seconds=self.inside("wait", line))
+
+    def do_cmd(self, node, options, loop, line):
+        node.update(command=self.parens("cmd", SHELL_QUOTES))
+
+    def do_launch(self, node, options, loop, line):
+        if self.match(r"[ \t]*(?=\()"):
+            try:
+                words = shlex.split(self.parens("launch", SHELL_QUOTES))
+            except ValueError:
+                self.fail("launch has an unfinished quote", line)
+        else:
+            m = self.match(r'[ \t]+(?:"([^"\n]+)"|((?:\{[^{}\n]*\}|[^\s"{}])+))')
+            words = [m.group(1) or m.group(2)] if m else []
+        if not words:
+            self.fail("launch needs a file name", line)
+        if "{" not in words[0] and not words[0].lower().endswith((".sh", ".appimage")):
+            self.fail(f"launch needs a .sh or .AppImage file, not {words[0]}", line)
+        node.update(words=[self.text(w, line) for w in words])
+
+    def do_droptoconsole(self, node, options, loop, line):
+        self.match(r"[ \t]*\([ \t]*\)")
+
+    def do_exit(self, node, options, loop, line):
+        how = self.parens("exit").lower()
+        if how not in EXITS:
+            self.fail(f"exit({how}) is unknown, use exit(poweroff) or exit(restart)", line)
+        node.update(how=how)
+
+    # ---- Pieces of statements ----
+
+    def parens(self, word, quotes=""):
+        """Reads "( ... )" on one line; inner brackets must be balanced, except
+        inside text wrapped in one of the given quote characters."""
+        if not self.match(r"[ \t]*\("):
+            self.fail(f'"{word}" needs brackets, for example {word}(...)')
+        start, depth, quote = self.i, 1, None
+        while self.i < len(self.s) and self.s[self.i] != "\n":
+            c = self.s[self.i]
+            if quote:
+                if c == "\\" and quote == '"':
+                    self.i += 1
+                elif c == quote:
+                    quote = None
+            elif c in quotes:
+                quote = c
+            elif quotes and c == "\\":
+                self.i += 1
+            elif c == "(":
+                depth += 1
+            elif c == ")":
+                depth -= 1
+                if depth == 0:
+                    self.i += 1
+                    return self.s[start:self.i - 1].strip()
+            self.i += 1
+        self.i = start
+        self.fail(f'"{word}(" is missing its closing ")"')
+
+    def arguments(self, word, line, named=False, **allowed):
+        """Reads word(name; "text"; key:value; ...). The name only if named."""
+        parts = [p.strip() for p in
+                 re.findall(r'(?:"(?:\\.|[^"\\])*"|[^;"])+', self.parens(word, '"'))]
+        out = []
+        example = f'{word}({"name; " if named else ""}"Hello")'
+        if named:
+            if not parts or not re.fullmatch(NAME, parts[0]):
+                self.fail(f"{word} needs a variable name first: {example}", line)
+            out.append(self.variable(parts.pop(0), line))
+        m = re.fullmatch(STRING, parts[0]) if parts else None
+        if not m:
+            self.fail(f"{word} needs its text in straight quotes: {example}", line)
+        out.append(self.text(m.group(1), line))
+        keys, settings = {k.lower(): k for k in allowed}, {}
+        for part in parts[1:]:
+            key, colon, value = (x.strip() for x in part.partition(":"))
+            if key.lower() in keys and colon:
+                settings[keys[key.lower()]] = value
+            elif part:
+                self.fail(f'{word} does not understand "{part}", use '
+                          + " or ".join(f"{k}:{v}" for k, v in allowed.items()), line)
+        return *out, settings
+
+    def flag(self, settings, key, line):
+        value = settings.get(key, "false").lower()
+        if value not in ("true", "false"):
+            self.fail(f"{key}: must be true or false", line)
+        return value == "true"
+
+    def setting(self, settings, key, line):
+        return self.whole(settings[key], f"{key}:", line) if key in settings else None
+
+    def inside(self, word, line):
+        return self.whole(self.parens(word, '"'), word, line)
+
+    def whole(self, source, what, line):
+        """The source must be one complete expression."""
+        if not source:
+            self.fail(f"{what} needs a value", line)
+        p = Parser(source, self, line)
+        value = p.expression()
+        p.match(r"[ \t]+")
+        if p.i < len(p.s):
+            p.fail(f'cannot understand "{p.s[p.i:]}"')
+        return value
+
+    def variable(self, name, line):
+        if not re.fullmatch(NAME, name):
+            self.fail(f'"{name}" cannot be a variable name, use letters, digits and _', line)
+        if name.lower() in RESERVED:
+            self.fail(f'"{name}" is part of the language and cannot be a variable name', line)
+        self.names.add(name)
+        return name
+
+    def text(self, raw, line):
+        """Text with {expression} parts and \\n, \\", \\\\, \\{ escapes."""
+        parts, plain, i = [], "", 0
+        while i < len(raw):
+            if raw[i] == "\\" and i + 1 < len(raw):
+                plain += "\n" if raw[i + 1] == "n" else raw[i + 1]
+                i += 2
+            elif raw[i] == "{":
+                end = raw.find("}", i)
+                if end < 0:
+                    self.fail('"{" in a text needs a closing "}", or write \\{', line)
+                if plain:
+                    parts.append(plain)
+                parts.append(self.whole(raw[i + 1:end].strip(), "{ }", line))
+                plain, i = "", end + 1
+            else:
+                plain += raw[i]
+                i += 1
+        if plain:
+            parts.append(plain)
+        return {"t": "text", "parts": parts}
+
+    def condition(self, options, line, word):
+        """An option of the picker or window around it, or an expression."""
+        start = self.i
+        for option in sorted(options or [], key=len, reverse=True):
+            if self.s.startswith(option, start):
+                self.i = start + len(option)
+                if self.match(r"[ \t]+do\b"):
+                    return {"t": "option", "name": option}
+        self.i = start
+        m = self.match(r"([^\n]+?)[ \t]+do\b")
+        if not m:
+            self.fail(f'"{word}" must look like: {word} something do ...', line)
+        label = m.group(1)
+        unknown = f'"{label}" is not one of the options here ({"; ".join(options)})' if options else None
+        self.i, uses = start, len(self.uses)
+        try:
+            value = self.expression()
+            if not self.match(r"[ \t]*do\b"):
+                self.fail(f'cannot understand "{label}"', line)
+        except OalpError:
+            if unknown:
+                self.fail(unknown, line)
+            raise
+        if value["t"] == "var" and unknown:
+            self.uses[uses:] = [(value["name"], line, unknown)]
+        return value
+
+    # ---- Expressions, from loosest to tightest ----
+
+    def expression(self):
+        a = self.both()
+        while self.match(r"[ \t]*or\b"):
+            a = {"t": "op", "op": "or", "a": a, "b": self.both()}
+        return a
+
+    def both(self):
+        a = self.negation()
+        while self.match(r"[ \t]*and\b"):
+            a = {"t": "op", "op": "and", "a": a, "b": self.negation()}
+        return a
+
+    def negation(self):
+        if self.match(r"[ \t]*not\b"):
+            return {"t": "not", "a": self.negation()}
+        a = self.sum()
+        m = self.match(r"[ \t]*(==|=|!=|<=|>=|<|>)")
+        if m:
+            op = "=" if m.group(1) == "==" else m.group(1)
+            a = {"t": "op", "op": op, "a": a, "b": self.sum()}
+        return a
+
+    def sum(self):
+        a = self.product()
+        while m := self.match(r"[ \t]*([+-])"):
+            a = {"t": "op", "op": m.group(1), "a": a, "b": self.product()}
+        return a
+
+    def product(self):
+        a = self.value()
+        while m := self.match(r"[ \t]*([*/%])"):
+            a = {"t": "op", "op": m.group(1), "a": a, "b": self.value()}
+        return a
+
+    def value(self):
+        self.match(r"[ \t]+")
+        line = self.line()
+        if self.match(r"-"):
+            return {"t": "neg", "a": self.value()}
+        if m := self.match(r"\d+(?:\.\d+)?"):
+            return {"t": "num", "v": float(m.group())}
+        if m := self.match(STRING):
+            return self.text(m.group(1), line)
+        if self.match(r"\("):
+            a = self.expression()
+            if not self.match(r"[ \t]*\)"):
+                self.fail('a "(" is missing its closing ")"', line)
+            return a
+        if self.match(r"random\b"):
+            if self.match(r"[ \t]*\("):
+                a = self.expression()
+                if self.match(r"[ \t]*;"):
+                    b = self.expression()
+                    if self.match(r"[ \t]*\)"):
+                        return {"t": "random", "a": a, "b": b}
+            self.fail("random must look like: random(1;6)", line)
+        if m := self.match(r"(true|false)\b"):
+            return {"t": "bool", "v": m.group(1).lower() == "true"}
+        m = re.compile(NAME).match(self.s, self.i)
+        if m and m.group().lower() not in RESERVED:
+            self.i = m.end()
+            self.uses.append((m.group(), line, f'"{m.group()}" is not set anywhere, use: set {m.group()} = ...'))
+            return {"t": "var", "name": m.group()}
+        rest = re.compile(r"\S*").match(self.s, self.i).group()
+        self.fail(f'expected a number, "text" or variable, not "{rest}"' if rest
+                  else 'expected a number, "text" or variable', line)
+
+
+# ---- Values: numbers (float), texts (str) and true/false (bool) ----
+
+def show(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    return format(v, ".10g") if isinstance(v, float) else v
+
+
+def number(v, line):
+    if isinstance(v, float):
+        return v
+    if isinstance(v, str) and re.fullmatch(r"\s*-?\d+(\.\d+)?\s*", v, re.A):
+        return float(v)
+    raise OalpError(f'line {line}: "{show(v)}" is not a number')
+
+
+def truth(v):
+    return v not in ("", "false") if isinstance(v, str) else bool(v)
+
+
+def evaluate(e, names, line):
+    t = e["t"]
+    if t in ("num", "bool"):
+        return e["v"]
+    if t == "text":
+        return "".join(p if isinstance(p, str) else show(evaluate(p, names, line)) for p in e["parts"])
+    if t == "var":
+        if e["name"] not in names:
+            raise OalpError(f'line {line}: "{e["name"]}" has no value yet')
+        return names[e["name"]]
+    if t == "not":
+        return not truth(evaluate(e["a"], names, line))
+    a = evaluate(e["a"], names, line)
+    if t == "neg":
+        return -number(a, line)
+    if t == "op" and e["op"] in ("and", "or"):
+        if truth(a) == (e["op"] == "or"):
+            return truth(a)
+        return truth(evaluate(e["b"], names, line))
+    b = evaluate(e["b"], names, line)
+    if t == "random":
+        low, high = sorted((int(number(a, line)), int(number(b, line))))
+        return float(random.randint(low, high))
+    op = e["op"]
+    if op == "+" and not (isinstance(a, float) and isinstance(b, float)):
+        return show(a) + show(b)
+    if op in ("=", "!="):
+        try:
+            same = number(a, line) == number(b, line)
+        except OalpError:
+            same = show(a) == show(b)
+        return same == (op == "=")
+    a, b = number(a, line), number(b, line)
+    if op in "/%" and b == 0:
+        raise OalpError(f"line {line}: cannot divide by 0")
+    return {"+": lambda: a + b, "-": lambda: a - b, "*": lambda: a * b, "/": lambda: a / b,
+            "%": lambda: a % b, "<": lambda: a < b, ">": lambda: a > b,
+            "<=": lambda: a <= b, ">=": lambda: a >= b}[op]()
+
+
+# ---- The screen ----
+
+def gtk():
+    import gi
+    gi.require_version("Gtk", "3.0")
+    gi.require_version("Gdk", "3.0")
+    from gi.repository import Gdk, GLib, Gtk, Pango
+    if not Gtk.init_check()[0]:
+        raise OalpError("the screen could not be opened")
+    return Gtk, Gdk, GLib, Pango
+
+
+def pick(options, text=None):
+    """Full-screen menu, one button per option. None if the window is closed."""
+    Gtk, _, _, Pango = gtk()
+    chosen = []
+    window = Gtk.Window(title="1app Linux")
+    window.connect("destroy", Gtk.main_quit)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=24,
+                  halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+    big = Pango.AttrList.from_string("0 -1 scale 1.6")
+    if text:
+        box.add(Gtk.Label(label=text, attributes=big, wrap=True, margin_bottom=12))
+    for option in options:
+        button = Gtk.Button(width_request=420)
+        button.add(Gtk.Label(label=option, attributes=big, margin=12))
+        button.connect("clicked", lambda _, o=option: (chosen.append(o), window.destroy()))
+        box.add(button)
+    scroll = Gtk.ScrolledWindow()
+    scroll.add(box)
+    window.add(scroll)
+    window.show_all()
+    Gtk.main()
+    return chosen[0] if chosen else None
+
+
+def show_window(text, buttons, exit_shown=False, make_field=None, seconds=None):
+    """Message box. Returns the button's name, or "exit". make_field(Gtk) can add
+    a widget: it returns (widget, accept), and accept() must allow closing."""
+    Gtk, Gdk, GLib, _ = gtk()
+    chosen = ["exit"]
+    # A dialog keeps its frame; other windows are made full-screen.
+    window = Gtk.Window(title="1app Linux", type_hint=Gdk.WindowTypeHint.DIALOG,
+                        resizable=False, deletable=exit_shown,
+                        window_position=Gtk.WindowPosition.CENTER)
+    window.connect("destroy", Gtk.main_quit)
+    # Without an exit button, one of the buttons has to be used.
+    window.connect("delete-event", lambda *_: not exit_shown)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=24, margin=24)
+    box.add(Gtk.Label(label=text, wrap=True, max_width_chars=70))
+    accept = lambda: True
+    if make_field:
+        field, accept = make_field(Gtk)
+        box.add(field)
+
+    def clicked(_, name):
+        if name == "exit" and exit_shown or accept():
+            chosen.append(name)
+            window.destroy()
+
+    if buttons or exit_shown:
+        row = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True,
+                          halign=Gtk.Align.CENTER, column_spacing=8, row_spacing=8, max_children_per_line=4,
+                          min_children_per_line=min(4, len(buttons) + exit_shown))
+        for n, (name, label) in enumerate([(b, b) for b in buttons] + [("exit", "Exit")] * exit_shown):
+            button = Gtk.Button(label=label, width_request=120, can_default=True)
+            button.connect("clicked", clicked, name)
+            row.add(button)
+            if n == 0:
+                window.set_default(button)
+        box.add(row)
+    window.add(box)
+    window.show_all()
+    if seconds is not None:
+        GLib.timeout_add(int(seconds * 1000), window.destroy)
+    Gtk.main()
+    return chosen[-1]
+
+
+def ask_text(text, default, is_number, hidden):
+    result = []
+
+    def field(Gtk):
+        entry = Gtk.Entry(text=default, visibility=not hidden, activates_default=True, width_chars=36)
+
+        def accept():
+            result[:] = [entry.get_text()]
+            if is_number:
+                try:
+                    result[0] = number(result[0], 0)
+                except OalpError:
+                    entry.set_icon_from_icon_name(Gtk.EntryIconPosition.SECONDARY, "dialog-error")
+                    entry.set_icon_tooltip_text(Gtk.EntryIconPosition.SECONDARY, "Please enter a number")
+                    return False
+            return True
+        return entry, accept
+    show_window(text, ["OK"], make_field=field)
+    return result[0]
+
+
+def ask_slider(text, low, high, default):
+    result = []
+
+    def field(Gtk):
+        whole = low.is_integer() and high.is_integer() and high - low > 1
+        step = 1 if whole else (high - low) / 100
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, low, high, step)
+        scale.set_value(default)
+        scale.set_size_request(420, -1)
+        return scale, lambda: result.append(float(round(scale.get_value()) if whole else scale.get_value())) or True
+    show_window(text, ["OK"], make_field=field)
+    return result[-1]
+
+
+def ask_checkbox(text, default):
+    result = []
+
+    def field(Gtk):
+        check = Gtk.CheckButton(label=text, active=default, halign=Gtk.Align.CENTER)
+        return check, lambda: result.append(check.get_active()) or True
+    show_window("", ["OK"], make_field=field)
+    return result[-1]
+
+
+# ---- Running ----
+
+def launch(words, line):
+    path = os.path.join(os.getcwd(), words[0].replace("\\", "/"))
+    if not path.lower().endswith((".sh", ".appimage")):
+        raise OalpError(f"line {line}: launch needs a .sh or .AppImage file, not {words[0]}")
+    if not os.path.isfile(path):
+        raise OalpError(f"line {line}: {words[0]} is not on the USB stick")
+    command = [path] + words[1:]
+    if path.lower().endswith(".sh"):
+        command.insert(0, "bash")
+    try:
+        status = subprocess.call(command)
+    except OSError as e:
+        raise OalpError(f"line {line}: {words[0]} could not start: {e.strerror}")
+    if status:
+        raise OalpError(f"line {line}: {words[0]} stopped with error {status}")
+
+
+def console():
+    """A terminal in the folder of the program. Returns when it is closed."""
+    subprocess.call(["xterm", "-maximized", "-title", "1app Linux", "-fa", "DejaVu Sans Mono", "-fs", "14",
+                     "-bg", "black", "-fg", "gray90", "-e", "bash", "-c",
+                     'echo "1app Linux console. Type exit to go back."; exec bash'])
+
+
+def choose_file(text, kind, line):
+    files = sorted((f for f in os.listdir(".") if not f.startswith(".") and os.path.isfile(f)
+                    and (kind == "all" or f.lower().endswith("." + kind))), key=str.lower)
+    if not files:
+        raise OalpError(f"line {line}: there are no files to choose from")
+    while True:
+        if chosen := pick(files, text):
+            return chosen
+
+
+def run(body, names, choice=None):
+    """Returns an exit status, BREAK, or None to carry on after this block."""
+    for n in body:
+        t, line, status = n["t"], n["line"], None
+        get = lambda e: evaluate(e, names, line)
+        num = lambda e, default: default if e is None else number(get(e), line)
+        if t == "picker":
+            status = run(n["body"], names, pick(n["options"]))
+        elif t == "window":
+            clicked = show_window(get(n["text"]), n["buttons"], n["exit"])
+            status = run(n["body"], names, clicked)
+            if status is None and n["exit"] and clicked == "exit":
+                status = 0  # the Exit button ends the program
+        elif t == "input":
+            default = "" if n["default"] is None else show(get(n["default"]))
+            names[n["name"]] = ask_text(get(n["text"]), default, n["number"], n["hidden"])
+        elif t == "slider":
+            low, high = num(n["from"], 0.0), num(n["to"], 100.0)
+            if low >= high:
+                raise OalpError(f"line {line}: slider needs from: to be smaller than to:")
+            default = min(max(num(n["default"], low), low), high)
+            names[n["name"]] = ask_slider(get(n["text"]), low, high, default)
+        elif t == "checkbox":
+            default = n["default"] is not None and truth(get(n["default"]))
+            names[n["name"]] = ask_checkbox(get(n["text"]), default)
+        elif t == "file":
+            names[n["name"]] = choose_file(get(n["text"]), n["type"], line)
+        elif t == "notify":
+            show_window(get(n["text"]), [], seconds=max(0.0, num(n["seconds"], 3.0)))
+        elif t == "set":
+            names[n["name"]] = get(n["value"])
+        elif t == "if":
+            c = n["cond"]
+            yes = choice == c["name"] if c["t"] == "option" else truth(get(c))
+            status = run(n["body"] if yes != n["negate"] else n["else"] or [], names, choice)
+        elif t in ("repeat", "while"):
+            left = max(0, int(num(n["times"], 0))) if t == "repeat" else None
+            while status is None and (truth(get(n["cond"])) if left is None else left > 0):
+                if left is not None:
+                    left -= 1
+                status = run(n["body"], names, choice)
+            if status == BREAK:
+                status = None
+        elif t == "break":
+            status = BREAK
+        elif t == "wait":
+            time.sleep(max(0.0, num(n["seconds"], 0.0)))
+        elif t == "cmd":
+            # Like a shell script: a failing command is logged, not fatal.
+            env = {**os.environ, **{k: show(v) for k, v in names.items()}}
+            failed = subprocess.call(["bash", "-c", n["command"]], env=env)
+            if failed:
+                print(f'line {line}: cmd({n["command"]}) returned {failed}', file=sys.stderr)
+        elif t == "launch":
+            launch([get(w) for w in n["words"]], line)
+        elif t == "droptoconsole":
+            console()
+        elif t == "exit":
+            status = EXITS[n["how"]]
+        if status is not None:
+            return status
+    return None
+
+
+def main():
+    path = os.path.abspath(sys.argv[1])
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            program = Parser(f.read()).program()
+        os.chdir(os.path.dirname(path))
+        return run(program, {}) or 0
+    except OalpError as e:
+        print(f"{os.path.basename(path)}, {e}", file=sys.stderr, flush=True)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

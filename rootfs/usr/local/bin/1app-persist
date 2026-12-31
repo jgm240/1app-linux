@@ -1,0 +1,27 @@
+#!/bin/bash
+# Mounts 1APPL.PERS/home.img from the USB stick as the app's home folder.
+# FAT32 has no symlinks, permissions or case-sensitive names, which many
+# programs need, so the files live in an ext4 filesystem inside that file.
+STICK=/run/live/medium
+DIR=$STICK/1APPL.PERS
+IMG=$DIR/home.img
+MAX_MB=3072
+
+[ -d "$DIR" ] || { echo "No 1APPL.PERS folder: nothing will be saved."; exit 0; }
+mount -o remount,rw "$STICK" || exit 1
+
+if [ ! -f "$IMG" ]; then
+    free=$(( $(df --output=avail -m "$STICK" | tail -n 1) - 64 ))
+    size=$(( free < MAX_MB ? free : MAX_MB ))
+    [ "$size" -ge 64 ] || { echo "Not enough free space on the stick for 1APPL.PERS."; exit 1; }
+    echo "1app Linux: preparing storage for saved files, please wait..." >/dev/tty1
+    # Build under another name, so an interrupted run is not mistaken for a good file.
+    rm -f "$DIR/home.new"
+    truncate -s "${size}M" "$DIR/home.new" && mkfs.ext4 -q -F -m 0 "$DIR/home.new" &&
+        sync && mv "$DIR/home.new" "$IMG" || exit 1
+fi
+
+# Repairs what a pulled stick or power cut left behind. 0-2 mean usable.
+e2fsck -p "$IMG"; [ $? -le 2 ] || exit 1
+mount -o loop,noatime,nodev "$IMG" /home/app || exit 1
+chown app:app /home/app

@@ -1,0 +1,20 @@
+# No accessibility service is installed; do not let GTK wait for one.
+export NO_AT_BRIDGE=1
+xset s off -dpms
+xsetroot -solid '#202020' -cursor_name left_ptr
+dbus-update-activation-environment --systemd DISPLAY XAUTHORITY LANG
+openbox --config-file /etc/1app-openbox.xml &
+# Without a real graphics driver (virtual machines, some PCs), the screen can lag
+# one update behind, and a new window stays invisible until something else moves.
+# Redrawing a single pixel every second brings it up.
+case $(basename -a $(readlink -f /sys/class/drm/card*/device/driver) 2>/dev/null) in
+    *i915*|*xe*|*amdgpu*|*radeon*|*nouveau*) ;;
+    *) (while sleep 1; do xrefresh -geometry 1x1+0+0 || exit; done) & ;;
+esac
+
+# Start the app only once the window manager is ready to show its window.
+for _ in $(seq 50); do
+    xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id' && break
+    sleep 0.1
+done
+exec 1app-launch

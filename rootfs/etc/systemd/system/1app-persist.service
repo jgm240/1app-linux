@@ -1,0 +1,13 @@
+[Unit]
+Description=Persistent files from 1APPL.PERS
+After=local-fs.target
+Before=getty@tty1.service systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/1app-persist
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target

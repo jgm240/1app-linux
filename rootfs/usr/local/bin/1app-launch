@@ -1,0 +1,123 @@
+#!/bin/bash
+# Runs inside the X session: reads 1APPCFG.TXT and starts the one app.
+STICK=${STICK:-/run/live/medium}
+CFG=$STICK/1APPCFG.TXT
+LOG=/tmp/1app.log
+
+# Print the value of KEY=value. Parsed, never executed. Copes with Windows
+# line endings, a UTF-8 BOM, spaces around "=" and quotes around the value.
+cfg() {
+    [ -r "$CFG" ] || return 0
+    sed -e '1s/^\xEF\xBB\xBF//' -e 's/\r$//' "$CFG" |
+        sed -nE "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*(.*)$/\1/Ip" |
+        tail -n 1 | sed -E -e 's/[[:space:]]+$//' -e "s/^\"(.*)\"$/\1/" -e "s/^'(.*)'$/\1/"
+}
+
+# Prints the top-level files of the stick matching the given find tests, sorted
+# by name and NUL-separated. Skips hidden files such as macOS "._" copies.
+stick_files() {
+    find "$STICK" -maxdepth 1 -type f ! -name '.*' \( "$@" \) -print0 | LC_ALL=C.UTF-8 sort -zf
+}
+
+# Sets APP to the full path, or PROBLEM to a message.
+find_app() {
+    local name found
+    APP= PROBLEM=
+    name=$(cfg APP)
+    if [[ ${name^^} = FIRSTSH || ${name^^} = FIRSTAPPIMG ]]; then
+        local ext=sh; [ "${name^^}" = FIRSTAPPIMG ] && ext=AppImage
+        mapfile -d '' found < <(stick_files -iname "*.$ext")
+        APP=${found[0]}
+        [ -n "$APP" ] || PROBLEM="1APPCFG.TXT says APP=$name, but there is no .$ext file on the USB stick."
+    elif [ -n "$name" ]; then
+        name=${name//\\//}
+        APP=$STICK/${name#/}
+        [ -f "$APP" ] || PROBLEM="1APPCFG.TXT says APP=$name, but that file is not on the USB stick."
+    else
+        mapfile -d '' found < <(stick_files -iname '*.sh' -o -iname '*.appimage' -o -iname '*.oalp')
+        case ${#found[@]} in
+            1) APP=${found[0]} ;;
+            0) PROBLEM="There is no .sh, .AppImage or .OALP file on the USB stick." ;;
+            *) PROBLEM="There are several programs on the USB stick. Set APP= in 1APPCFG.TXT to choose one." ;;
+        esac
+    fi
+    [ -n "$PROBLEM" ] && return
+    case ${APP,,} in
+        *.sh|*.appimage|*.oalp) ;;
+        *) PROBLEM="APP must be a .sh, .AppImage or .OALP file, not $name" ;;
+    esac
+}
+
+run_app() {
+    local args=() a
+    a=$(cfg ARGS)
+    [ -n "$a" ] && mapfile -t args < <(xargs printf '%s\n' <<<"$a")
+    cd "$(dirname "$APP")" || return
+    case ${APP,,} in
+        *.sh) bash "$APP" "${args[@]}" ;;
+        *.oalp) 1app-oalp "$APP" ;;
+        *)    "$APP" "${args[@]}" ;;
+    esac
+}
+
+setup() {
+    local v
+    v=$(cfg KEYBOARD); [ -n "$v" ] && setxkbmap "$v"
+    v=$(cfg TIMEZONE); [ -n "$v" ] && sudo timedatectl set-timezone "$v"
+    v=$(cfg WIFI_SSID)
+    if [ -n "$v" ]; then
+        local pw sec=()
+        pw=$(cfg WIFI_PASSWORD)
+        [ -n "$pw" ] && sec=(wifi-sec.key-mgmt wpa-psk wifi-sec.psk "$pw")
+        sudo nmcli connection delete 1app-wifi 2>/dev/null
+        sudo nmcli connection add type wifi con-name 1app-wifi ssid "$v" "${sec[@]}"
+    fi
+}
+
+main() {
+    local status onexit wait
+    setup >/tmp/1app-setup.log 2>&1
+    onexit=$(cfg ONEXIT); onexit=${onexit,,}
+    if systemctl -q is-failed 1app-persist.service; then
+        zenity --warning --no-markup --title="1app Linux" --width=520 --timeout=30 \
+            --text="The storage in 1APPL.PERS could not be opened. Nothing will be saved this time.
+
+$(sudo journalctl -b -u 1app-persist.service -o cat -n 8)"
+    fi
+    while :; do
+        find_app
+        if [ -z "$PROBLEM" ]; then
+            run_app >"$LOG" 2>&1
+            status=$?
+            if [[ ${APP,,} = *.oalp ]]; then
+                case $status in
+                    100) break ;;               # exit(poweroff)
+                    101) sleep 1; continue ;;   # exit(restart)
+                esac
+            fi
+            if [ $status -eq 0 ]; then
+                [ "$onexit" = restart ] && { sleep 1; continue; }
+                break
+            fi
+            PROBLEM="$(basename "$APP") stopped with error $status.
+
+$(tail -n 15 "$LOG" | cut -c1-300 | iconv -c -f UTF-8 -t UTF-8)"
+        fi
+        # An unattended machine in restart mode must recover by itself.
+        wait=(); [ "$onexit" = restart ] && wait=(--timeout=30)
+        zenity --question --no-markup --title="1app Linux" --width=640 --icon=dialog-error \
+            --text="$PROBLEM" --ok-label="Try again" --cancel-label="Shut down" "${wait[@]}"
+        case $? in
+            1) break ;;
+            0|5) ;;  # try again, or the timeout ran out
+            *) # zenity itself failed: never leave an empty screen
+               xmessage -center -timeout 30 -buttons "Try again:0,Shut down:1" "$PROBLEM"
+               [ $? -eq 1 ] && break
+               sleep 2 ;;
+        esac
+    done
+    sudo systemctl poweroff
+    sleep infinity
+}
+
+[ "${BASH_SOURCE[0]}" = "$0" ] && main
