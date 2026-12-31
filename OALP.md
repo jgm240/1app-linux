@@ -38,10 +38,14 @@ if appimage do cmd(chmod +x App.AppImage)  launch App.AppImage
 | `while(X) { ... }` | Runs the lines as long as X is true. |
 | `break` | Leaves the loop. |
 | `wait(2)` | Waits 2 seconds. |
+| `breakpoint menu` | Marks a place in the program with a name. |
+| `gotobp menu` | Jumps to that breakpoint, forwards or back. |
 
 X is an option of the picker or window around it, or a condition such as `age > 17`.
 
 For more than one line, use brackets: `if X do {` ... `}`.
+
+`gotobp` works from inside any `{ }`, but it cannot jump into a `{ }` it is not already in. Every breakpoint needs its own name.
 
 **Values:** numbers (`50`, `1.5`), `"text"`, `true`, `false`, variables and `random(1;6)`.
 
@@ -52,6 +56,19 @@ For more than one line, use brackets: `if X do {` ... `}`.
 | Combine | `and` `or` `not` |
 
 `+` joins if one side is text: `"Level " + 3`.
+
+## Data
+
+| Command | What it does |
+|---|---|
+| `time(name; 24h)` | Saves the time in a variable: `24h` gives `14:05`, `12h` gives `2:05 PM`. |
+| `date(name; DMY)` | Saves the date: `DMY` gives `31.12.2026`, `MDY` gives `12/31/2026`, `YMD` gives `2026-12-31`. |
+| `save(name)` | Keeps the variable for the next start, in `1APPL.PERS`. Each program has its own saved values. |
+| `load(name; default:0)` | Gets it back. `default:` is used if nothing was saved yet. |
+| `exists(name; "App.AppImage")` | Saves `true` if the file is on the stick, otherwise `false`. |
+| `output(name; command)` | Runs a shell command and saves what it prints. |
+
+Time and date use `TIMEZONE` from `1APPCFG.TXT`.
 
 ## Actions
 
@@ -79,4 +96,23 @@ if minutes < 10 do {
 }
 launch {game}
 exit(restart)
+```
+
+A menu that comes back after each program and counts the starts:
+
+```
+load(starts; default:0)
+breakpoint menu
+time(now; 24h)
+picker(Play;Time;Shut down) {
+  if Time do {
+    window("It is {now}. Programs started: {starts}")
+    gotobp menu
+  }
+  if Shut down do exit(poweroff)
+}
+set starts = starts + 1
+save(starts)
+launch App.AppImage
+gotobp menu
 ```

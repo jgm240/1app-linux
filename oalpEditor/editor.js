@@ -63,7 +63,7 @@ function changed() {
 }
 
 // ---- Text view ----
-const WORDS = new RegExp(`^(?:${[...OALP.RESERVED].join("|")})$`, "i");
+const WORDS = new RegExp(`^(?:${[...OALP.RESERVED, ...OALP.COMMANDS].join("|")})$`, "i");
 function colorize(source) {
   const esc = s => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
   let out = "", depth = 0;
@@ -119,11 +119,20 @@ const PALETTE = [
     ["If not", () => node("if", { negate: true, src: { cond: "" }, body: [], else: null })],
     ["If … else", () => node("if", { negate: false, src: { cond: "" }, body: [], else: [] })],
     ["Set a variable", () => node("set", { name: "number", src: { value: "50*10" } })]]],
-  ["Loops", "loop", [
+  ["Loops and jumps", "loop", [
     ["Repeat", () => node("repeat", { src: { times: "3" }, body: [] })],
     ["Repeat while", () => node("while", { src: { cond: "true" }, body: [] })],
     ["Leave the loop", () => node("break")],
+    ["Breakpoint", () => node("breakpoint", { name: "menu" })],
+    ["Go to breakpoint", () => node("gotobp", { name: "menu" })],
     ["Wait", () => node("wait", { src: { seconds: "1" } })]]],
+  ["Data", "data", [
+    ["Get the time", () => node("time", { name: "time", format: "24h" })],
+    ["Get the date", () => node("date", { name: "date", format: "DMY" })],
+    ["Save for next time", () => node("save", { name: "number" })],
+    ["Load saved value", () => node("load", { name: "number", src: { default: "0" } })],
+    ["Check for a file", () => node("exists", { name: "found", src: { text: "App.AppImage" } })],
+    ["Read a command's output", () => node("output", { name: "result", command: "uname -r" })]]],
   ["Actions", "action", [
     ["Launch a program", () => node("launch", { src: { words: ["App.AppImage"] } })],
     ["Run a command", () => node("cmd", { command: "echo hello" })],
@@ -132,7 +141,8 @@ const PALETTE = [
   ["Notes", "note", [["Comment", () => node("comment", { src: { text: "Note" } })]]],
 ];
 const KIND = { picker: "screen", window: "screen", input: "screen", slider: "screen", checkbox: "screen", file: "screen",
-  notify: "screen", if: "logic", set: "logic", repeat: "loop", while: "loop", break: "loop", wait: "loop",
+  notify: "screen", if: "logic", set: "logic", repeat: "loop", while: "loop", break: "loop", wait: "loop", breakpoint: "loop", gotobp: "loop",
+  time: "data", date: "data", save: "data", load: "data", exists: "data", output: "data",
   launch: "action", cmd: "action", droptoconsole: "action", exit: "action", comment: "note" };
 
 // Text fields show \" as ", everything else as it is in the program.
@@ -216,7 +226,7 @@ function parts(n, options) {
   const s = n.src;
   const value = (label, key, placeholder) => field(label, s[key], v => { s[key] = v.trim(); }, { code: true, placeholder });
   const say = label => field(label, toField(s.text), v => { s.text = toRaw(v); });
-  const name = () => field("Variable name", n.name, v => { n.name = v.trim(); }, { code: true });
+  const name = (label = "Variable name") => field(label, n.name, v => { n.name = v.trim(); }, { code: true });
   switch (n.t) {
     case "picker": return [words("Menu"), ...optionList(n, "options", "Option")];
     case "window": return [words("Window"), say("Text"), words("buttons"), ...optionList(n, "buttons", "Button"),
@@ -242,6 +252,14 @@ function parts(n, options) {
       words("with"), field("Arguments", s.words.slice(1).map(w => (/^[^\s"'\\]+$/.test(w) ? w : `"${w.replace(/[\\"]/g, "\\$&")}"`)).join(" "),
         v => { s.words = [s.words[0], ...(OALP.shellSplit(v) || [v])]; }, { code: true, placeholder: "no arguments" })];
     case "cmd": return [words("Run command"), field("Command", n.command, v => { n.command = v.trim(); }, { code: true })];
+    case "breakpoint": return [words("Breakpoint"), name("Breakpoint name")];
+    case "gotobp": return [words("Go to breakpoint"), name("Breakpoint name")];
+    case "time": return [words("Save the time as"), name(), choice("Format", n.format, [["24h", "24h (14:05)"], ["12h", "12h (2:05 PM)"]], v => { n.format = v; })];
+    case "date": return [words("Save the date as"), name(), choice("Format", n.format, [["DMY", "31.12.2026"], ["MDY", "12/31/2026"], ["YMD", "2026-12-31"]], v => { n.format = v; })];
+    case "save": return [words("Save"), name(), words("for next time")];
+    case "load": return [words("Load saved"), name(), words("or use"), value("Value if nothing is saved", "default", '""')];
+    case "exists": return [words("Check if"), say("File"), words("exists, save as"), name()];
+    case "output": return [words("Run command"), field("Command", n.command, v => { n.command = v.trim(); }, { code: true }), words("save output as"), name()];
     case "droptoconsole": return [words("Drop to console")];
     case "exit": return [choice("What to do", n.how, [["poweroff", "Shut down the PC"], ["restart", "Start this program again"]], v => { n.how = v; })];
     case "comment": return [words("#"), field("Comment", s.text, v => { s.text = v; })];
@@ -466,6 +484,9 @@ addEventListener("keydown", e => {
   if ((e.key === "Delete" || e.key === "Backspace") && selected) { e.preventDefault(); remove(selected); commit(true); }
 });
 
+// What the preview saved, for as long as the editor is open.
+const savedValues = new Map();
+
 // ---- Run preview: shows the program's windows, but starts nothing for real ----
 let cancel = null;   // stops the running preview
 const STOPPED = Symbol("stopped");
@@ -557,6 +578,16 @@ async function preview() {
     },
     async wait(seconds) { log(`Wait ${OALP.show(seconds)} s`); await pause(seconds * 1000); },
     async cmd(command) { log(`Command (not run here): ${command}`); },
+    save(name, value) { savedValues.set(name, value); log(`Saved: ${name} = ${OALP.show(value)}`); },
+    load: name => savedValues.get(name),
+    async exists(file) {
+      if (files && !/[\\/]/.test(file)) return files.some(f => f.toLowerCase() === file.toLowerCase());
+      return await menu(["Yes", "No"], `Does ${file} exist?`, "On the PC, this looks on the USB stick.") === "Yes";
+    },
+    output(command) {
+      log(`Command (not run here): ${command}`);
+      return form(`What should this command answer?\n${command}`, el("input", { type: "text" }), i => i.value);
+    },
     console() {
       log("Console opened");
       return ask(done => dialog("On the PC, a Linux console opens here.", el("button", { onclick: () => done() }, "Close it (exit)")));

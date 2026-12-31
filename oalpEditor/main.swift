@@ -51,6 +51,7 @@ final class OalpDocument: NSDocument, WKScriptMessageHandler, WKNavigationDelega
             text = new
             updateChangeCount(.changeDone)
         case "stick": StickUpdater.shared.look(for: self)
+        case "stickLatest": StickUpdater.shared.lookUpRelease(for: self)
         case "stickSave", "stickUpdate": StickUpdater.shared.handle(body, from: self)
         default: break
         }

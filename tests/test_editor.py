@@ -15,6 +15,7 @@ texts = {n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isin
 texts |= {"set r = " + t for t in texts if len(t) < 40}
 texts |= {
     'set n = 1\npicker(Play now;b c) {\n# hi\nif Play now do launch("a b.sh" "x {n}" y) # yo\nifnot b c do {\nrepeat(2) {\nbreak\n}\n}\nelse do wait(1)\n}',
+    'breakpoint top # x\ntime(time; 12h) date(date;mdy)\nload(a; default:"x") save(a)\npicker(a;b) {\nif a do gotobp top\nif b do output(o; echo "a;b") exists(e; "{o}.sh")\n}\ngotobp end\nbreakpoint end\nset t = time + date',
     'input(a; "A?"; default:"x;y"; number:true; hidden:true)\nslider(b; "B"; from:-1; to:10*2; default:3)\ncheckbox(c; "C"; default:true)\n'
     'file(d; "D"; type:AppImage)\nnotify("{a} \\"q\\" \\{ {b*2}"; seconds:1.5)\nwhile(c and not b > 3) {\nset b = b + 1\n}\nlaunch {d}\n'
     'window("x"; buttons:"Play now" No; exitButtonShown:true) {\nif exit do exit(restart)\nif Play now do cmd(echo "$(date)" \')\')\n}',

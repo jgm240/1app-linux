@@ -33,9 +33,13 @@ final class StickUpdater: NSObject, URLSessionDownloadDelegate {
 
     func look(for page: OalpDocument) {
         sendSticks(to: page)
-        fetchRelease { release in
+        lookUpRelease(for: page)
+    }
+
+    func lookUpRelease(for page: OalpDocument) {
+        fetchRelease { release, problem in
             self.release = release
-            page.stickPage("showLatest", release.map { ["version": $0.version, "size": $0.size] })
+            page.stickPage("showLatest", release.map { ["version": $0.version, "size": $0.size] }, problem)
         }
     }
 
@@ -90,11 +94,13 @@ final class StickUpdater: NSObject, URLSessionDownloadDelegate {
         text?.split(whereSeparator: \.isNewline).first { $0.hasPrefix("VERSION=") }.map { $0.dropFirst(8).trimmingCharacters(in: .whitespaces) }
     }
 
-    private func fetchRelease(_ done: @escaping (Release?) -> Void) {
+    // Gives the release, or the reason why there is none.
+    private func fetchRelease(_ done: @escaping (Release?, String?) -> Void) {
         var request = URLRequest(url: latest, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         request.setValue("oalpEditor", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: request) { data, _, _ in
+        URLSession.shared.dataTask(with: request) { data, response, error in
             var release: Release?
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             if let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let tag = json["tag_name"] as? String,
                let asset = (json["assets"] as? [[String: Any]])?.first(where: { $0["name"] as? String == "1app-update.zip" }),
@@ -103,7 +109,13 @@ final class StickUpdater: NSObject, URLSessionDownloadDelegate {
                 release = Release(version: tag.hasPrefix("v") ? String(tag.dropFirst()) : tag, url: url,
                                   size: (asset["size"] as? NSNumber)?.int64Value ?? 0, sha256: String(digest.dropFirst(7)))
             }
-            DispatchQueue.main.async { done(release) }
+            let problem: String? = release != nil ? nil
+                : error.map { "GitHub could not be reached: \($0.localizedDescription)" }
+                ?? (status == 404 ? "There is no published version on GitHub yet."
+                    : status == 403 || status == 429 ? "GitHub allows no more requests from this network for now. Try again in an hour."
+                    : status == 200 ? "The newest release on GitHub has no update file."
+                    : "GitHub answered with error \(status).")
+            DispatchQueue.main.async { done(release, problem) }
         }.resume()
     }
 

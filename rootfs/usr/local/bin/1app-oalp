@@ -6,6 +6,7 @@ Exit status: 0 end of file, 1 error, 100 exit(poweroff), 101 exit(restart).
 oalpEditor/oalp.js is a second implementation of Parser and evaluate().
 tests/test_editor.py checks that both agree.
 """
+import json
 import os
 import random
 import re
@@ -17,9 +18,12 @@ import time
 SHELL_QUOTES = "\"'"
 EXITS = {"poweroff": 100, "restart": 101}
 BREAK = "break"
+FORMATS = {"time": ("24h", "12h"), "date": ("YMD", "DMY", "MDY")}   # the first is the default
 COMMANDS = ("picker window input slider checkbox file notify set if ifnot else "
             "repeat while break wait cmd launch dropToConsole exit").lower().split()
 RESERVED = set(COMMANDS) | {"do", "and", "or", "not", "true", "false", "random"}
+# Not reserved, so that time(time) works.
+COMMANDS += "time date exists output save load breakpoint gotobp".split()
 STRING = r'"((?:\\.|[^"\\\n])*)"'
 NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 
@@ -57,7 +61,32 @@ class Parser:
         for name, line, message in self.uses:
             if name not in self.names:
                 self.fail(message, line)
+        self.check_jumps(body)
         return body
+
+    def check_jumps(self, body):
+        """gotobp can jump inside its own block and to the blocks around it."""
+        seen = set()
+
+        def collect(nodes):
+            for n in nodes:
+                if n["t"] == "breakpoint":
+                    if n["name"] in seen:
+                        self.fail(f'there are two breakpoints called "{n["name"]}"', n["line"])
+                    seen.add(n["name"])
+                collect(n.get("body") or [])
+                collect(n.get("else") or [])
+
+        def check(nodes, reachable):
+            reachable = reachable | {n["name"] for n in nodes if n["t"] == "breakpoint"}
+            for n in nodes:
+                if n["t"] == "gotobp" and n["name"] not in reachable:
+                    self.fail(f'breakpoint "{n["name"]}" is inside a {{ }} that gotobp cannot jump into' if n["name"] in seen
+                              else f'there is no breakpoint "{n["name"]}"', n["line"])
+                check(n.get("body") or [], reachable)
+                check(n.get("else") or [], reachable)
+        collect(body)
+        check(body, set())
 
     # ---- Blocks and statements ----
 
@@ -203,6 +232,48 @@ class Parser:
             self.fail(f"launch needs a .sh or .AppImage file, not {words[0]}", line)
         node.update(words=[self.text(w, line) for w in words])
 
+    def do_time(self, node, options, loop, line):
+        word = node["t"]
+        name, _, form = (x.strip() for x in self.parens(word).partition(";"))
+        if not name:
+            self.fail(f"{word} needs a variable name first: {word}(name; {FORMATS[word][0]})", line)
+        known = {f.lower(): f for f in FORMATS[word]}
+        form = form or FORMATS[word][0]
+        if form.lower() not in known:
+            self.fail(f'{word} does not know "{form}", use ' + " or ".join(FORMATS[word]), line)
+        node.update(name=self.variable(name, line), format=known[form.lower()])
+
+    do_date = do_time
+
+    def do_exists(self, node, options, loop, line):
+        name, text, _ = self.arguments("exists", line, True)
+        node.update(name=name, text=text)
+
+    def do_output(self, node, options, loop, line):
+        name, _, command = (x.strip() for x in self.parens("output", SHELL_QUOTES).partition(";"))
+        if not name or not command:
+            self.fail("output must look like: output(name; command)", line)
+        node.update(name=self.variable(name, line), command=command)
+
+    def do_save(self, node, options, loop, line):
+        name = self.parens("save")
+        if not re.fullmatch(NAME, name):
+            self.fail("save needs a variable name: save(name)", line)
+        self.uses.append((name, line, f'"{name}" is not set anywhere, use: set {name} = ...'))
+        node.update(name=name)
+
+    def do_load(self, node, options, loop, line):
+        name, settings = self.arguments("load", line, True, False, default="0")
+        node.update(name=name, default=self.setting(settings, "default", line))
+
+    def do_breakpoint(self, node, options, loop, line):
+        m = self.match(r"[ \t]+(" + NAME + r")(?=[\s#}]|$)")
+        if not m:
+            self.fail(f'"{node["t"]}" needs a name of letters, digits and _: {node["t"]} menu', line)
+        node.update(name=m.group(1))
+
+    do_gotobp = do_breakpoint
+
     def do_droptoconsole(self, node, options, loop, line):
         self.match(r"[ \t]*\([ \t]*\)")
 
@@ -242,27 +313,29 @@ class Parser:
         self.i = start
         self.fail(f'"{word}(" is missing its closing ")"')
 
-    def arguments(self, word, line, named=False, **allowed):
-        """Reads word(name; "text"; key:value; ...). The name only if named."""
+    def arguments(self, word, line, named=False, texted=True, **allowed):
+        """Reads word(name; "text"; key:value; ...). The name only if named,
+        the text only if texted."""
         parts = [p.strip() for p in
                  re.findall(r'(?:"(?:\\.|[^"\\])*"|[^;"])+', self.parens(word, '"'))]
         out = []
-        example = f'{word}({"name; " if named else ""}"Hello")'
+        example = f"{word}(" + "; ".join(["name"] * named + ['"Hello"'] * texted) + ")"
         if named:
             if not parts or not re.fullmatch(NAME, parts[0]):
                 self.fail(f"{word} needs a variable name first: {example}", line)
             out.append(self.variable(parts.pop(0), line))
-        m = re.fullmatch(STRING, parts[0]) if parts else None
-        if not m:
-            self.fail(f"{word} needs its text in straight quotes: {example}", line)
-        out.append(self.text(m.group(1), line))
+        if texted:
+            m = re.fullmatch(STRING, parts.pop(0)) if parts else None
+            if not m:
+                self.fail(f"{word} needs its text in straight quotes: {example}", line)
+            out.append(self.text(m.group(1), line))
         keys, settings = {k.lower(): k for k in allowed}, {}
-        for part in parts[1:]:
+        for part in parts:
             key, colon, value = (x.strip() for x in part.partition(":"))
             if key.lower() in keys and colon:
                 settings[keys[key.lower()]] = value
             elif part:
-                self.fail(f'{word} does not understand "{part}", use '
+                self.fail(f'{word} does not understand "{part}"' + (", use " if allowed else "")
                           + " or ".join(f"{k}:{v}" for k, v in allowed.items()), line)
         return *out, settings
 
@@ -636,68 +709,137 @@ def choose_file(text, kind, line):
             return chosen
 
 
+def clock(kind, form, now=None):
+    now = now or time.localtime()
+    if kind == "time":
+        return time.strftime("%H:%M", now) if form == "24h" else \
+            f"{now.tm_hour % 12 or 12}:{now.tm_min:02} {'AM' if now.tm_hour < 12 else 'PM'}"
+    return time.strftime({"YMD": "%Y-%m-%d", "DMY": "%d.%m.%Y", "MDY": "%m/%d/%Y"}[form], now)
+
+
+def storage():
+    """Saved variables, one file per program, in the persistent home folder."""
+    return os.path.expanduser(f"~/.local/share/oalp/{os.path.basename(sys.argv[1])}.json")
+
+
+def load_all():
+    try:
+        with open(storage(), encoding="utf-8") as f:
+            saved = json.load(f)
+        return {k: float(v) if type(v) is int else v for k, v in saved.items()}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def save_value(name, value, line):
+    saved = {**load_all(), name: value}
+    try:
+        os.makedirs(os.path.dirname(storage()), exist_ok=True)
+        with open(storage() + ".new", "w", encoding="utf-8") as f:
+            json.dump(saved, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(storage() + ".new", storage())
+    except OSError as e:
+        raise OalpError(f"line {line}: {name} could not be saved: {e.strerror}")
+
+
+def shell(command, names, line, **options):
+    """Like a shell script: a failing command is logged, not fatal."""
+    env = {**os.environ, **{k: show(v) for k, v in names.items()}}
+    done = subprocess.run(["bash", "-c", command], env=env, **options)
+    if done.returncode:
+        print(f"line {line}: {command} returned {done.returncode}", file=sys.stderr, flush=True)
+    return done.stdout
+
+
 def run(body, names, choice=None):
-    """Returns an exit status, BREAK, or None to carry on after this block."""
-    for n in body:
-        t, line, status = n["t"], n["line"], None
-        get = lambda e: evaluate(e, names, line)
-        num = lambda e, default: default if e is None else number(get(e), line)
-        if t == "picker":
-            status = run(n["body"], names, pick(n["options"]))
-        elif t == "window":
-            clicked = show_window(get(n["text"]), n["buttons"], n["exit"])
-            status = run(n["body"], names, clicked)
-            if status is None and n["exit"] and clicked == "exit":
-                status = 0  # the Exit button ends the program
-        elif t == "input":
-            default = "" if n["default"] is None else show(get(n["default"]))
-            names[n["name"]] = ask_text(get(n["text"]), default, n["number"], n["hidden"])
-        elif t == "slider":
-            low, high = num(n["from"], 0.0), num(n["to"], 100.0)
-            if low >= high:
-                raise OalpError(f"line {line}: slider needs from: to be smaller than to:")
-            default = min(max(num(n["default"], low), low), high)
-            names[n["name"]] = ask_slider(get(n["text"]), low, high, default)
-        elif t == "checkbox":
-            default = n["default"] is not None and truth(get(n["default"]))
-            names[n["name"]] = ask_checkbox(get(n["text"]), default)
-        elif t == "file":
-            names[n["name"]] = choose_file(get(n["text"]), n["type"], line)
-        elif t == "notify":
-            show_window(get(n["text"]), [], seconds=max(0.0, num(n["seconds"], 3.0)))
-        elif t == "set":
-            names[n["name"]] = get(n["value"])
-        elif t == "if":
-            c = n["cond"]
-            yes = choice == c["name"] if c["t"] == "option" else truth(get(c))
-            status = run(n["body"] if yes != n["negate"] else n["else"] or [], names, choice)
-        elif t in ("repeat", "while"):
-            left = max(0, int(num(n["times"], 0))) if t == "repeat" else None
-            while status is None and (truth(get(n["cond"])) if left is None else left > 0):
-                if left is not None:
-                    left -= 1
-                status = run(n["body"], names, choice)
-            if status == BREAK:
-                status = None
-        elif t == "break":
-            status = BREAK
-        elif t == "wait":
-            time.sleep(max(0.0, num(n["seconds"], 0.0)))
-        elif t == "cmd":
-            # Like a shell script: a failing command is logged, not fatal.
-            env = {**os.environ, **{k: show(v) for k, v in names.items()}}
-            failed = subprocess.call(["bash", "-c", n["command"]], env=env)
-            if failed:
-                print(f'line {line}: cmd({n["command"]}) returned {failed}', file=sys.stderr)
-        elif t == "launch":
-            launch([get(w) for w in n["words"]], line)
-        elif t == "droptoconsole":
-            console()
-        elif t == "exit":
-            status = EXITS[n["how"]]
-        if status is not None:
+    """Returns an exit status, BREAK, ("goto", name), or None to carry on after
+    this block."""
+    i = 0
+    while i < len(body):
+        status = step(body[i], names, choice)
+        i += 1
+        if isinstance(status, tuple):
+            target = [k for k, n in enumerate(body) if n["t"] == "breakpoint" and n["name"] == status[1]]
+            if not target:
+                return status
+            i = target[0]
+        elif status is not None:
             return status
     return None
+
+
+def step(n, names, choice):
+    """Runs one statement; returns the same as run()."""
+    t, line, status = n["t"], n["line"], None
+    get = lambda e: evaluate(e, names, line)
+    num = lambda e, default: default if e is None else number(get(e), line)
+    if t == "picker":
+        status = run(n["body"], names, pick(n["options"]))
+    elif t == "window":
+        clicked = show_window(get(n["text"]), n["buttons"], n["exit"])
+        status = run(n["body"], names, clicked)
+        if status is None and n["exit"] and clicked == "exit":
+            status = 0  # the Exit button ends the program
+    elif t == "input":
+        default = "" if n["default"] is None else show(get(n["default"]))
+        names[n["name"]] = ask_text(get(n["text"]), default, n["number"], n["hidden"])
+    elif t == "slider":
+        low, high = num(n["from"], 0.0), num(n["to"], 100.0)
+        if low >= high:
+            raise OalpError(f"line {line}: slider needs from: to be smaller than to:")
+        default = min(max(num(n["default"], low), low), high)
+        names[n["name"]] = ask_slider(get(n["text"]), low, high, default)
+    elif t == "checkbox":
+        default = n["default"] is not None and truth(get(n["default"]))
+        names[n["name"]] = ask_checkbox(get(n["text"]), default)
+    elif t == "file":
+        names[n["name"]] = choose_file(get(n["text"]), n["type"], line)
+    elif t == "notify":
+        show_window(get(n["text"]), [], seconds=max(0.0, num(n["seconds"], 3.0)))
+    elif t == "set":
+        names[n["name"]] = get(n["value"])
+    elif t == "if":
+        c = n["cond"]
+        yes = choice == c["name"] if c["t"] == "option" else truth(get(c))
+        status = run(n["body"] if yes != n["negate"] else n["else"] or [], names, choice)
+    elif t in ("repeat", "while"):
+        left = max(0, int(num(n["times"], 0))) if t == "repeat" else None
+        while status is None and (truth(get(n["cond"])) if left is None else left > 0):
+            if left is not None:
+                left -= 1
+            status = run(n["body"], names, choice)
+        if status == BREAK:
+            status = None
+    elif t == "break":
+        status = BREAK
+    elif t == "wait":
+        time.sleep(max(0.0, num(n["seconds"], 0.0)))
+    elif t == "cmd":
+        shell(n["command"], names, line)
+    elif t == "output":
+        names[n["name"]] = shell(n["command"], names, line, stdout=subprocess.PIPE).decode("utf-8", "replace").rstrip("\n")
+    elif t in FORMATS:
+        names[n["name"]] = clock(t, n["format"])
+    elif t == "exists":
+        names[n["name"]] = os.path.exists(get(n["text"]).replace("\\", "/"))
+    elif t == "save":
+        if n["name"] not in names:
+            raise OalpError(f'line {line}: "{n["name"]}" has no value yet')
+        save_value(n["name"], names[n["name"]], line)
+    elif t == "load":
+        saved = load_all()
+        names[n["name"]] = saved[n["name"]] if n["name"] in saved else "" if n["default"] is None else get(n["default"])
+    elif t == "gotobp":
+        status = ("goto", n["name"])
+    elif t == "launch":
+        launch([get(w) for w in n["words"]], line)
+    elif t == "droptoconsole":
+        console()
+    elif t == "exit":
+        status = EXITS[n["how"]]
+    return status
 
 
 def main():

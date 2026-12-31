@@ -30,6 +30,7 @@ class Test(unittest.TestCase):
                 f.write(text.encode())
             err, old = io.StringIO(), os.getcwd()
             with mock.patch.object(oalp, "pick", side_effect=choices), \
+                 mock.patch.dict(os.environ, HOME=d), \
                  mock.patch.object(oalp, "show_window", side_effect=choices) as self.window, \
                  mock.patch.object(oalp, "ask_text", side_effect=choices), \
                  mock.patch.object(oalp, "ask_slider", side_effect=choices) as self.slider, \
@@ -124,6 +125,21 @@ class Test(unittest.TestCase):
             'file(a; "x"; type:exe)': "must be AppImage",
             'notify("{1")': 'needs a closing "}"',
             "set a = random(1)": "random must look like",
+            "time()": "needs a variable name first",
+            "time(t; 13h)": "use 24h or 12h",
+            "date(d; x)": "use YMD or DMY or MDY",
+            "time(if)": "part of the language",
+            "breakpoint": "needs a name",
+            "breakpoint a-b": "needs a name",
+            "gotobp x": 'there is no breakpoint "x"',
+            "breakpoint x\nbreakpoint x": "line 2: there are two breakpoints",
+            "gotobp x\nrepeat(2) {\nbreakpoint x\n}": "line 1: breakpoint \"x\" is inside",
+            "save(x)": '"x" is not set anywhere',
+            "save(1)": "save needs a variable name",
+            "if false do set x = 1\nsave(x)": "has no value yet",
+            "load(x; y:1)": "use default:0",
+            "output(x)": "must look like",
+            'exists(x; "a"; b:c)': 'does not understand "b:c"',
             "set a = 1/0": "cannot divide by 0",
             'set a = "x" * 2': '"x" is not a number',
             "if false do set a = 1\nset b = a": 'line 2: "a" has no value yet',
@@ -193,6 +209,32 @@ class Test(unittest.TestCase):
         self.assertEqual(self.go('checkbox(c; "Sure?")\nifnot c do cmd(echo no >>log)', False)[2], ["no"])
         self.assertEqual(self.go('file(f; "Game?"; type:AppImage)\nlaunch {f}', "App.AppImage", files=self.APP)[2], ["app:"])
         self.assertIn("no files to choose", self.go('file(f; "?"; type:sh)')[1])
+
+    def test_time_and_date(self):
+        import time
+        at = lambda h, m: time.struct_time((2026, 3, 9, h, m, 0, 0, 68, 0))
+        for form, h, want in (("24h", 9, "09:05"), ("12h", 9, "9:05 AM"), ("12h", 0, "12:05 AM"), ("12h", 12, "12:05 PM"), ("12h", 23, "11:05 PM")):
+            self.assertEqual(oalp.clock("time", form, at(h, 5)), want)
+        self.assertEqual([oalp.clock("date", f, at(1, 1)) for f in ("YMD", "DMY", "MDY")], ["2026-03-09", "09.03.2026", "03/09/2026"])
+        log = self.go('time(time)\ntime(t; 12H)\ndate(date;DMY)\ncmd(echo "$time|$t|$date" >>log)')[2]
+        self.assertRegex(log[0], r"^\d\d:\d\d\|\d+:\d\d [AP]M\|\d\d\.\d\d\.\d{4}$")
+
+    def test_breakpoints(self):
+        self.assertEqual(self.go("set i = 0\nbreakpoint again\nset i = i + 1\ncmd(echo $i >>log)\nif i < 3 do gotobp again\ncmd(echo end >>log)")[2], ["1", "2", "3", "end"])
+        self.assertEqual(self.go("gotobp end\ncmd(echo no >>log)\nbreakpoint end")[2], [])
+        menu = "breakpoint menu\npicker(a;b) {\nif a do gotobp menu\nif b do repeat(5) {\ngotobp out\n}\n}\ncmd(echo no >>log)\nbreakpoint out # x\nexit(restart)"
+        self.assertEqual(self.go(menu, "a", "a", "b"), (101, "", []))
+        self.assertEqual(self.go("repeat(2) {\nset x = 1\ngotobp skip\ncmd(echo no >>log)\nbreakpoint skip\ncmd(echo yes >>log)\n}")[2], ["yes", "yes"])
+
+    def test_save_and_load(self):
+        self.assertEqual(self.go('load(n; default:5)\nload(t)\nset n = n * 2\nset t = "ä"\nset b = true\nsave(n) save(t) save(b)\nset n = 0\nset t = 0\n'
+                                 'load(n)\nload(t)\nload(b)\ncmd(echo "$n $t $b" >>log)')[2], ["10 ä true"])
+        self.assertEqual(self.go("cmd(mkdir -p ~/.local/share/oalp; echo '{bad' > ~/.local/share/oalp/M.OALP.json)\nload(n; default:7)\nsave(n)\nload(n)\ncmd(echo $n >>log)")[2], ["7"])
+
+    def test_output_and_exists(self):
+        status, err, log = self.go('output(o; echo "a;b"; echo 5; echo oops >&2)\ncmd(echo "$o" >>log)\noutput(n; echo 20)\nset n = n + 1\nset m = n - 1\n'
+                                   'exists(e; "M.OALP") exists(f; "gone{m}")\ncmd(echo "$n $e $f" >>log)')
+        self.assertEqual((status, log), (0, ["a;b", "5", "201 true false"]))
 
     def test_console(self):
         with mock.patch.object(oalp, "console") as console:

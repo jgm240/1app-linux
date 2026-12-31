@@ -38,7 +38,7 @@ const StickPage = typeof document === "undefined" ? null : (() => {
     no: "Norwegian", se: "Swedish", fi: "Finnish", pl: "Polish", cz: "Czech", sk: "Slovak", hu: "Hungarian", si: "Slovenian",
     hr: "Croatian", ro: "Romanian", tr: "Turkish", gr: "Greek", ua: "Ukrainian", ru: "Russian", jp: "Japanese" };
   const KEYS = ["APP", "ARGS", "ONEXIT", "KEYBOARD", "TIMEZONE", "WIFI_SSID", "WIFI_PASSWORD"];
-  let sticks = null, latest = null, looking = false, current = 0, inputs = {}, message = "", failed = false;
+  let sticks = null, latest = null, looking = false, problem = "", current = 0, inputs = {}, message = "", failed = false;
 
   const stick = () => sticks && sticks[current];
   const values = () => Object.fromEntries(KEYS.map(k => [k, inputs[k].value]));
@@ -68,13 +68,14 @@ const StickPage = typeof document === "undefined" ? null : (() => {
   function versionPart() {
     const s = stick(), known = latest && latest.version;
     const status = looking ? "Looking for the newest version on GitHub…"
-      : !known ? "The newest version could not be looked up on GitHub."
+      : !known ? problem || "The newest version could not be looked up on GitHub."
       : known === s.version ? `This is the newest version.` : `Version ${known} is available on GitHub (${Math.round(latest.size / 1e6)} MB).`;
     const newer = known && known !== s.version;
     return el("section", {}, el("h2", {}, "System"),
       el("p", {}, s.version ? `1app Linux ${s.version}` : "1app Linux, a version before 1.1", el("br"), status),
       el("div.buttons", {},
         known ? el("button" + (newer ? ".primary" : ""), { onclick: () => update(false) }, newer ? `Update to ${known}` : "Install again") : null,
+        !known && !looking ? el("button", { onclick: () => { look(false); drawVersion(); } }, "Try again") : null,
         el("button", { onclick: () => update(true) }, "Update from a file…")),
       el("small", {}, "An update replaces only the system. Your settings, programs and saved files stay."));
   }
@@ -133,9 +134,14 @@ const StickPage = typeof document === "undefined" ? null : (() => {
     message = "";
     host.postMessage({ t: "stickUpdate", path: stick().path, file: fromFile });
   }
-  function look() {
+  function look(sticksToo = true) {
     message = ""; looking = true;
-    if (host) host.postMessage({ t: "stick" });
+    if (host) host.postMessage({ t: sticksToo ? "stick" : "stickLatest" });
+  }
+  // Redraws only this part, so settings that are being typed stay.
+  function drawVersion() {
+    const part = $("stick-body").querySelectorAll("section")[1];
+    if (stick() && part) part.replaceWith(versionPart());
   }
 
   return {
@@ -149,11 +155,9 @@ const StickPage = typeof document === "undefined" ? null : (() => {
       current = Math.max(0, list.findIndex(s => s.path === path));
       draw();
     },
-    showLatest(release) {
-      latest = release; looking = false;
-      // Redraw only this part, so settings that are being typed stay.
-      const part = $("stick-body").querySelectorAll("section")[1];
-      if (stick() && part) part.replaceWith(versionPart());
+    showLatest(release, why) {
+      latest = release; problem = why || ""; looking = false;
+      drawVersion();
     },
     saved(error, config) {
       failed = Boolean(error);

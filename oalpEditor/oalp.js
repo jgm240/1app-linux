@@ -7,9 +7,12 @@
 "use strict";
 const OALP = (() => {
   const EXITS = ["poweroff", "restart"];
+  const FORMATS = { time: ["24h", "12h"], date: ["YMD", "DMY", "MDY"] };   // the first is the default
   const COMMANDS = ("picker window input slider checkbox file notify set if ifnot else " +
     "repeat while break wait cmd launch dropToConsole exit").toLowerCase().split(" ");
   const RESERVED = new Set([...COMMANDS, "do", "and", "or", "not", "true", "false", "random"]);
+  // Not reserved, so that time(time) works.
+  COMMANDS.push(..."time date exists output save load breakpoint gotobp".split(" "));
   const STRING = '"((?:\\\\.|[^"\\\\\\n])*)"';
   const NAME = "[A-Za-z_][A-Za-z0-9_]*";
   const COMMAND = new RegExp("(" + [...COMMANDS].sort((a, b) => b.length - a.length).join("|") + ")\\b", "iy");
@@ -54,7 +57,37 @@ const OALP = (() => {
       }
       for (const [name, line, message] of this.uses)
         if (!this.names.has(name)) this.errors.push(new OalpError(line, message));
+      // Lines with mistakes are missing from the tree, so jumps can only be checked without any.
+      if (!this.errors.length) this.checkJumps(body);
       return { body, errors: this.errors };
+    }
+
+    // gotobp can jump inside its own block and to the blocks around it.
+    checkJumps(body) {
+      const seen = new Set();
+      const report = (message, line) => this.errors.push(new OalpError(line, message));
+      const collect = nodes => {
+        for (const n of nodes) {
+          if (n.t === "breakpoint") {
+            if (seen.has(n.name)) report(`there are two breakpoints called "${n.name}"`, n.line);
+            seen.add(n.name);
+          }
+          collect(n.body || []);
+          collect(n.else || []);
+        }
+      };
+      const check = (nodes, around) => {
+        const reachable = new Set([...around, ...nodes.filter(n => n.t === "breakpoint").map(n => n.name)]);
+        for (const n of nodes) {
+          if (n.t === "gotobp" && !reachable.has(n.name))
+            report(seen.has(n.name) ? `breakpoint "${n.name}" is inside a { } that gotobp cannot jump into`
+              : `there is no breakpoint "${n.name}"`, n.line);
+          check(n.body || [], reachable);
+          check(n.else || [], reachable);
+        }
+      };
+      collect(body);
+      check(body, []);
     }
 
     // ---- Blocks and statements ----
@@ -200,6 +233,36 @@ const OALP = (() => {
       n.words = words.map(w => this.text(w, line));
       n.src.words = words;
     }
+    do_time(n, options, loop, line) {
+      const word = n.t, [name, form] = this.halves(this.parens(word));
+      if (!name) this.fail(`${word} needs a variable name first: ${word}(name; ${FORMATS[word][0]})`, line);
+      const format = form ? FORMATS[word].find(f => f.toLowerCase() === form.toLowerCase()) : FORMATS[word][0];
+      if (!format) this.fail(`${word} does not know "${form}", use ${FORMATS[word].join(" or ")}`, line);
+      n.name = this.variable(name, line); n.format = format;
+    }
+    do_date(...a) { this.do_time(...a); }
+    do_exists(n, options, loop, line) { [n.name, n.text] = this.args(n, "exists", line, true, {}); }
+    do_output(n, options, loop, line) {
+      const [name, command] = this.halves(this.parens("output", "\"'"));
+      if (!name || !command) this.fail("output must look like: output(name; command)", line);
+      n.name = this.variable(name, line); n.command = command;
+    }
+    do_save(n, options, loop, line) {
+      const name = this.parens("save");
+      if (!full(NAME, name)) this.fail("save needs a variable name: save(name)", line);
+      this.uses.push([name, line, `"${name}" is not set anywhere, use: set ${name} = ...`]);
+      n.name = name;
+    }
+    do_load(n, options, loop, line) {
+      const [name, set] = this.args(n, "load", line, true, { default: "0" }, false);
+      n.name = name; n.default = this.setting(n, set, "default", line);
+    }
+    do_breakpoint(n, options, loop, line) {
+      const m = this.match(`[ \\t]+(${NAME})(?=[\\s#}]|$)`);
+      if (!m) this.fail(`"${n.t}" needs a name of letters, digits and _: ${n.t} menu`, line);
+      n.name = m[1];
+    }
+    do_gotobp(...a) { this.do_breakpoint(...a); }
     do_droptoconsole() { this.match("[ \\t]*\\([ \\t]*\\)"); }
     do_exit(n, options, loop, line) {
       n.how = this.parens("exit").toLowerCase();
@@ -224,23 +287,29 @@ const OALP = (() => {
       this.i = start;
       this.fail(`"${word}(" is missing its closing ")"`);
     }
-    args(n, word, line, named, allowed) {
+    halves(s) {
+      const at = s.indexOf(";");
+      return at < 0 ? [s.trim(), ""] : [s.slice(0, at).trim(), s.slice(at + 1).trim()];
+    }
+    args(n, word, line, named, allowed, texted = true) {
       const parts = (this.parens(word, '"').match(/(?:"(?:\\[^]|[^"\\])*"|[^;"])+/g) || []).map(p => p.trim());
-      const out = [], example = `${word}(${named ? "name; " : ""}"Hello")`;
+      const out = [], example = `${word}(${[named && "name", texted && '"Hello"'].filter(Boolean).join("; ")})`;
       if (named) {
         if (!parts.length || !full(NAME, parts[0])) this.fail(`${word} needs a variable name first: ${example}`, line);
         out.push(this.variable(parts.shift(), line));
       }
-      const m = parts.length ? full(STRING, parts[0]) : null;
-      if (!m) this.fail(`${word} needs its text in straight quotes: ${example}`, line);
-      out.push(this.text(m[1], line));
-      n.src.text = m[1];
+      if (texted) {
+        const m = parts.length ? full(STRING, parts.shift()) : null;
+        if (!m) this.fail(`${word} needs its text in straight quotes: ${example}`, line);
+        out.push(this.text(m[1], line));
+        n.src.text = m[1];
+      }
       const settings = {};
-      for (const part of parts.slice(1)) {
+      for (const part of parts) {
         const at = part.indexOf(":"), given = (at < 0 ? part : part.slice(0, at)).trim();
         const key = Object.keys(allowed).find(k => k.toLowerCase() === given.toLowerCase());
         if (key && at >= 0) settings[key] = part.slice(at + 1).trim();
-        else if (part) this.fail(`${word} does not understand "${part}", use ` +
+        else if (part) this.fail(`${word} does not understand "${part}"` + (Object.keys(allowed).length ? ", use " : "") +
           Object.entries(allowed).map(([k, v]) => `${k}:${v}`).join(" or "), line);
       }
       return [...out, settings];
@@ -423,6 +492,12 @@ const OALP = (() => {
         if (s.words.length === 1 && plainWord(s.words[0])) return "launch " + s.words[0];
         return `launch(${s.words.map(w => (plainWord(w) ? w : '"' + w.replace(/[\\"]/g, "\\$&") + '"')).join(" ")})`;
       }
+      case "time": case "date": return `${n.t}(${n.name}; ${n.format})`;
+      case "exists": return `exists(${n.name}; "${s.text}")`;
+      case "output": return `output(${n.name}; ${n.command})`;
+      case "save": return `save(${n.name})`;
+      case "load": return `load(${n.name}${extra(["default"])})`;
+      case "breakpoint": case "gotobp": return `${n.t} ${n.name}`;
       case "droptoconsole": return "dropToConsole";
       case "exit": return `exit(${n.how})`;
       default: return n.t;
@@ -501,14 +576,23 @@ const OALP = (() => {
     }
   }
 
+  function clock(kind, format, now = new Date()) {
+    const two = n => String(n).padStart(2, "0"), h = now.getHours();
+    if (kind === "time") return format === "24h" ? `${two(h)}:${two(now.getMinutes())}` : `${h % 12 || 12}:${two(now.getMinutes())} ${h < 12 ? "AM" : "PM"}`;
+    const y = now.getFullYear(), m = two(now.getMonth() + 1), d = two(now.getDate());
+    return { YMD: `${y}-${m}-${d}`, DMY: `${d}.${m}.${y}`, MDY: `${m}/${d}/${y}` }[format];
+  }
+
   // ---- Running. ui supplies the screen, so the editor can show a preview. ----
   // Ends with "poweroff", "restart" or "end".
   async function run(text, ui) {
     const { body, first } = parse(text);
     if (first) throw new OalpError(first.line, first.message);
     const names = new Map();
+    // Returns null, "break", how the program ends, or {goto: name}.
     const walk = async (nodes, choice) => {
-      for (const n of nodes) {
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
         if (n.t === "comment") continue;
         await ui.step(n, names);
         const line = n.line, get = e => evaluate(e, names, line);
@@ -562,16 +646,33 @@ const OALP = (() => {
             if (failed) throw new OalpError(line, `${words[0]} ${failed}`);
             break;
           }
+          case "time": case "date": names.set(n.name, clock(n.t, n.format)); break;
+          case "exists": names.set(n.name, await ui.exists(get(n.text))); break;
+          case "output": names.set(n.name, await ui.output(n.command, names)); break;
+          case "save":
+            if (!names.has(n.name)) throw new OalpError(line, `"${n.name}" has no value yet`);
+            ui.save(n.name, names.get(n.name));
+            break;
+          case "load": {
+            const saved = ui.load(n.name);
+            names.set(n.name, saved !== undefined ? saved : n.default === null ? "" : get(n.default));
+            break;
+          }
+          case "gotobp": status = { goto: n.name }; break;
           case "droptoconsole": await ui.console(); break;
           case "exit": status = n.how; break;
         }
-        if (status !== null) return status;
+        if (status !== null && status.goto) {
+          const target = nodes.findIndex(x => x.t === "breakpoint" && x.name === status.goto);
+          if (target < 0) return status;
+          i = target;
+        } else if (status !== null) return status;
       }
       return null;
     };
     return (await walk(body, null)) || "end";
   }
 
-  return { parse, generate, head, shellSplit, evaluate, show, run, isProgram, COMMANDS, RESERVED, NAME, OalpError };
+  return { parse, generate, head, shellSplit, evaluate, show, run, clock, isProgram, COMMANDS, RESERVED, NAME, OalpError };
 })();
 if (typeof module !== "undefined") module.exports = OALP;
