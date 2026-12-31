@@ -23,7 +23,7 @@ COMMANDS = ("picker window input slider checkbox file notify set if ifnot else "
             "repeat while break wait cmd launch dropToConsole exit").lower().split()
 RESERVED = set(COMMANDS) | {"do", "and", "or", "not", "true", "false", "random"}
 # Not reserved, so that time(time) works.
-COMMANDS += "time date exists output save load breakpoint gotobp".split()
+COMMANDS += "time date exists output save load breakpoint gotobp loop".split()
 STRING = r'"((?:\\.|[^"\\\n])*)"'
 NAME = r"[A-Za-z_][A-Za-z0-9_]*"
 
@@ -201,11 +201,27 @@ class Parser:
     def do_ifnot(self, node, options, loop, line):
         self.do_if(node, options, loop, line, "ifnot")
 
-    def do_repeat(self, node, options, loop, line):
-        node.update(times=self.inside("repeat", line), body=self.braces("repeat", options, True, line))
+    def do_repeat(self, node, options, loop, line, word="repeat"):
+        node.update(t="repeat")
+        node["times"], node["body"] = self.looped(word, options, line)
+
+    def do_loop(self, node, options, loop, line):
+        self.do_repeat(node, options, loop, line, "loop")
 
     def do_while(self, node, options, loop, line):
-        node.update(cond=self.inside("while", line), body=self.braces("while", options, True, line))
+        node["cond"], node["body"] = self.looped("while", options, line)
+
+    def looped(self, word, options, line):
+        """Reads "word(value) { ... }" or "word value do ..."."""
+        start = self.i
+        if self.match(r"[ \t]*(?=\()"):
+            value = self.parens(word, '"')
+            if self.match(r"\s*(?=\{)") or not self.match(r"(?=[^\n]*\bdo\b)"):
+                return self.whole(value, word, line), self.braces(word, options, True, line)
+            self.i = start   # the brackets were only part of the value
+        self.match(r"[ \t]+")
+        value = self.condition(None, line, word)
+        return value, self.after_do(options, True, line)
 
     def do_break(self, node, options, loop, line):
         if not loop:
@@ -403,7 +419,7 @@ class Parser:
         self.i = start
         m = self.match(r"([^\n]+?)[ \t]+do\b")
         if not m:
-            self.fail(f'"{word}" must look like: {word} something do ...', line)
+            self.fail(f'"{word}" must look like: {word} {"3" if word in ("loop", "repeat") else "something"} do ...', line)
         label = m.group(1)
         unknown = f'"{label}" is not one of the options here ({"; ".join(options)})' if options else None
         self.i, uses = start, len(self.uses)

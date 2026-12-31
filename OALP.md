@@ -34,8 +34,8 @@ if appimage do cmd(chmod +x App.AppImage)  launch App.AppImage
 | `ifnot X do ...` | Runs it if X is not true. |
 | `else do ...` | Directly after an `if` or `ifnot`: runs in the other case. |
 | `set name = value` | Saves a value in a variable. |
-| `repeat(5) { ... }` | Runs the lines 5 times. |
-| `while(X) { ... }` | Runs the lines as long as X is true. |
+| `loop 3 do ...` | Runs the rest of the line 3 times. |
+| `while X do ...` | Runs the rest of the line as long as X is true. |
 | `break` | Leaves the loop. |
 | `wait(2)` | Waits 2 seconds. |
 | `breakpoint menu` | Marks a place in the program with a name. |
@@ -43,7 +43,7 @@ if appimage do cmd(chmod +x App.AppImage)  launch App.AppImage
 
 X is an option of the picker or window around it, or a condition such as `age > 17`.
 
-For more than one line, use brackets: `if X do {` ... `}`.
+For more than one line, use brackets: `if X do {` ... `}`. This also works for `else`, `loop` and `while`. The older forms `repeat(3) { ... }` and `while(X) { ... }` do the same.
 
 `gotobp` works from inside any `{ }`, but it cannot jump into a `{ }` it is not already in. Every breakpoint needs its own name.
 

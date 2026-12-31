@@ -120,8 +120,8 @@ const PALETTE = [
     ["If … else", () => node("if", { negate: false, src: { cond: "" }, body: [], else: [] })],
     ["Set a variable", () => node("set", { name: "number", src: { value: "50*10" } })]]],
   ["Loops and jumps", "loop", [
-    ["Repeat", () => node("repeat", { src: { times: "3" }, body: [] })],
-    ["Repeat while", () => node("while", { src: { cond: "true" }, body: [] })],
+    ["Repeat", () => node("repeat", { src: { word: "loop", do: true, times: "3" }, body: [] })],
+    ["Repeat while", () => node("while", { src: { do: true, cond: "true" }, body: [] })],
     ["Leave the loop", () => node("break")],
     ["Breakpoint", () => node("breakpoint", { name: "menu" })],
     ["Go to breakpoint", () => node("gotobp", { name: "menu" })],

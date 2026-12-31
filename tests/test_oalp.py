@@ -118,6 +118,14 @@ class Test(unittest.TestCase):
             "break": "only works inside",
             "repeat(3)": 'followed by "{"',
             "repeat() {}": "needs a value",
+            "loop(3)": 'loop(...) must be followed by "{"',
+            "loop 3": "must look like: loop 3 do",
+            "loop do break": "must look like: loop 3 do",
+            "while": "must look like: while something do",
+            "loop 3 do": "nothing to do",
+            "while x do break": '"x" is not set anywhere',
+            'loop "x" do break': '"x" is not a number',
+            "loop 3 do {\nbreak": 'missing its closing "}"',
             "wait(1 2)": 'cannot understand "2"',
             'input("x")': "needs a variable name first",
             'input(a)': "straight quotes",
@@ -201,6 +209,21 @@ class Test(unittest.TestCase):
         self.assertEqual(self.go("set i = 0\nrepeat(3) {\nset i = i + 1\ncmd(echo $i >>log)\n}")[2], ["1", "2", "3"])
         self.assertEqual(self.go("set i = 0\nwhile(true) {\nset i = i + 1\nif i = 4 do break\n}\ncmd(echo $i >>log)")[2], ["4"])
         self.assertEqual(self.go("while(true) {\npicker(a;b) {\nif b do break\n}\n}\nexit(restart)", "a", "a", "b")[0], 101)
+
+    def test_loop_and_while_do(self):
+        count = "set i = 0\n%s\ncmd(echo $i >>log)"
+        for text, want in {
+            "loop 3 do set i = i + 1": "3", "LOOP 2*2 do set i = i + 1": "4", "loop (1+1)*2 do set i = i + 1": "4",
+            "loop (3) do set i = i + 1": "3", "loop 3 do {\nset i = i + 1\nif i = 2 do break\n}": "2", "loop(3) {\nset i = i + 1\n}": "3",
+            "repeat 3 do set i = i + 1": "3", "loop 0 do set i = 9": "0", "loop 2 do loop 3 do set i = i + 1": "6",
+            "while i < 5 do set i = i + 1": "5", "while (i < 5) and true do set i = i + 2": "6", "while not i = 3 do {\nset i = i + 1\n}": "3",
+            "while(i < 4) {\nset i = i + 1\n}": "4", "while true do set i = i + 1 if i > 6 do break": "7",
+            "if i = 1 do loop 3 do set i = 5 else do set i = 8": "8", 'while i != "x do" do set i = "x do"': "x do",
+            "set loop = 2\nloop loop do set i = i + 1": "2",
+        }.items():
+            with self.subTest(text):
+                self.assertEqual(self.go(count % text), (0, "", [want]))
+        self.assertEqual(self.go("picker(a;b) {\nloop 2 do if a do cmd(echo x >>log)\n}", "a")[2], ["x", "x"])
 
     def test_questions(self):
         self.assertEqual(self.go('input(n; "Name?"; default:"x")\ncmd(echo "$n" >>log)', "Zoë; rm")[2], ["Zoë; rm"])

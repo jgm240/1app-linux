@@ -12,7 +12,7 @@ const OALP = (() => {
     "repeat while break wait cmd launch dropToConsole exit").toLowerCase().split(" ");
   const RESERVED = new Set([...COMMANDS, "do", "and", "or", "not", "true", "false", "random"]);
   // Not reserved, so that time(time) works.
-  COMMANDS.push(..."time date exists output save load breakpoint gotobp".split(" "));
+  COMMANDS.push(..."time date exists output save load breakpoint gotobp loop".split(" "));
   const STRING = '"((?:\\\\.|[^"\\\\\\n])*)"';
   const NAME = "[A-Za-z_][A-Za-z0-9_]*";
   const COMMAND = new RegExp("(" + [...COMMANDS].sort((a, b) => b.length - a.length).join("|") + ")\\b", "iy");
@@ -208,13 +208,32 @@ const OALP = (() => {
       n.else = null;
     }
     do_ifnot(n, options, loop, line) { this.do_if(n, options, loop, line, "ifnot"); }
-    do_repeat(n, options, loop, line) {
-      n.times = this.inside(n, "times", "repeat", line);
-      n.body = this.braces("repeat", options, true, line);
+    do_repeat(n, options, loop, line, word = "repeat") {
+      n.t = "repeat";
+      this.looped(n, "times", word, options, line);
     }
-    do_while(n, options, loop, line) {
-      n.cond = this.inside(n, "cond", "while", line);
-      n.body = this.braces("while", options, true, line);
+    do_loop(n, options, loop, line) { this.do_repeat(n, options, loop, line, "loop"); }
+    do_while(n, options, loop, line) { this.looped(n, "cond", "while", options, line); }
+    // Reads "word(value) { ... }" or "word value do ...". src.word and src.do
+    // remember how it was written.
+    looped(n, key, word, options, line) {
+      const start = this.i;
+      n.src.word = word;
+      if (this.match("[ \\t]*(?=\\()")) {
+        const value = this.parens(word, '"');
+        if (this.match("\\s*(?=\\{)") || !this.match("(?=[^\\n]*\\bdo\\b)")) {
+          n[key] = this.whole(n.src[key] = value, word, line);
+          n.body = this.braces(word, options, true, line);
+          return;
+        }
+        this.i = start;   // the brackets were only part of the value
+      }
+      this.match("[ \\t]+");
+      const from = this.i;
+      n[key] = this.condition(null, line, word);
+      n.src[key] = this.s.slice(from, this.i).replace(/[ \t]*do$/i, "");
+      n.src.do = true;
+      n.body = this.afterDo(options, true, line);
     }
     do_break(n, options, loop, line) { if (!loop) this.fail('"break" only works inside repeat or while', line); }
     do_wait(n, options, loop, line) { n.seconds = this.inside(n, "seconds", "wait", line); }
@@ -364,7 +383,7 @@ const OALP = (() => {
         }
       this.i = start;
       const m = this.match("([^\\n]+?)[ \\t]+do\\b");
-      if (!m) this.fail(`"${word}" must look like: ${word} something do ...`, line);
+      if (!m) this.fail(`"${word}" must look like: ${word} ${word === "loop" || word === "repeat" ? "3" : "something"} do ...`, line);
       if (broken) return { t: "option", name: m[1] };
       const unknown = list.length ? `"${m[1]}" is not one of the options here (${list.join("; ")})` : null;
       this.i = start;
@@ -484,8 +503,10 @@ const OALP = (() => {
       case "notify": return `notify("${s.text}"${extra(["seconds"])})`;
       case "set": return `set ${n.name} = ${s.value}`;
       case "if": return `${n.negate ? "ifnot" : "if"} ${s.cond} do`;
-      case "repeat": return `repeat(${s.times})`;
-      case "while": return `while(${s.cond})`;
+      case "repeat": case "while": {
+        const word = s.word || n.t, value = n.t === "while" ? s.cond : s.times;
+        return s.do ? `${word} ${value} do` : `${word}(${value})`;
+      }
       case "wait": return `wait(${s.seconds})`;
       case "cmd": return `cmd(${n.command})`;
       case "launch": {
@@ -522,7 +543,8 @@ const OALP = (() => {
       if (n.t === "if") {
         out += " " + after(n.body);
         if (n.else) { at.line++; out += `\n${indent}else do ` + after(n.else); }
-      } else if (n.t === "window" ? n.body.length : n.body) out += " " + inner(n.body);
+      } else if (n.src.do) out += " " + after(n.body);
+      else if (n.t === "window" ? n.body.length : n.body) out += " " + inner(n.body);
       out += "\n";
       at.line++;
     }
