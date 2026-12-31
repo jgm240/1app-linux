@@ -54,6 +54,7 @@ Everything the program stores in its home folder (`/home/app`) is kept, for exam
 - A `.sh` file should wait for the program it starts. When the script ends, the PC shuts down.
 - AppImages must be the x86_64 version.
 - If the program fails, its last messages are shown on screen. The full log is `/tmp/1app.log`.
+- Known issue: in virtual machines, and possibly on PCs without a supported graphics driver, a new window can stay invisible until you move the mouse.
 - If the screen stays black, press Esc (UEFI) or hold Shift (older BIOS) at startup and choose safe graphics.
 
 ## Build it yourself
